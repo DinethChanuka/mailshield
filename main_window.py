@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 
 from PyQt5.QtCore import (
     Qt,
+    QEvent,
     QSize,
     QTimer,
     QUrl,
@@ -69,6 +70,11 @@ from theme import (
     SETTINGS,
     ensure_font_resolved,
     FONT_FAMILY_CSS,
+    shortcut_hint,
+    rgba,
+    theme_bus,
+    has_bg_image,
+    panel_bg,
 )
 from utils import ago, make_avatar, section_label, map_imap_error
 from alerts import ToastManager, AlertBanner, ErrorDialog
@@ -183,8 +189,18 @@ class MainWindow(QMainWindow):
         self._loading_animation_timer: Optional[QTimer] = None
         self._loading_dots = 0
         self._current_email: Optional["EmailMsg"] = None
+        self._selected_email_id: Optional[str] = None
         self._email_by_id: Dict[str, "EmailMsg"] = {}
         self._deep_in_progress = False
+        self._list_filter = "all"
+        self._applying_theme = False
+        self._filter_btns: Dict[str, QPushButton] = {}
+        self._inbox_unread_lbl: Optional[QLabel] = None
+        self._search_box: Optional[QFrame] = None
+        self._search_focused = False
+        self._search_hint_lbl: Optional[QLabel] = None
+        self._compose_hint_lbl: Optional[QLabel] = None
+        self._status_sep_lbl: Optional[QLabel] = None
 
         # Widgets that need inline-style refresh on theme change
         self._sidebar_frame: Optional[QFrame] = None
@@ -196,6 +212,13 @@ class MainWindow(QMainWindow):
         self._acct_indicator_lbl: Optional[QLabel] = None
         self._logo_icon_lbl: Optional[QLabel] = None
         self._logo_title_lbl: Optional[QLabel] = None
+        self._logo_tag_lbl: Optional[QLabel] = None
+        self._status_user_lbl: Optional[QLabel] = None
+        self._section_labels: List[QLabel] = []
+        self._utility_btns: List[tuple] = []
+        self._list_empty_state: Optional[EmptyState] = None
+        self._detail_empty_state: Optional[EmptyState] = None
+        self._security_dashboard: Optional["SecurityDashboardDialog"] = None
 
         self._load_bg()
         self.setWindowTitle("MailShield")
@@ -205,6 +228,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.toast = ToastManager(self)
         self._setup_shortcuts()
+        theme_bus.changed.connect(self._on_bus_theme_changed)
 
         self.db_load_thread: Optional["QThread"] = None
 
@@ -296,12 +320,16 @@ class MainWindow(QMainWindow):
         rl.addWidget(self._banner_container)
 
         sp = QSplitter(Qt.Horizontal)
+        sp.setObjectName("MainSplitter")
         sp.setHandleWidth(1)
+        sp.setChildrenCollapsible(False)
+        sp.setStyleSheet(f"QSplitter#MainSplitter::handle{{background:{C('border')};}}")
+        self._main_splitter = sp
         sp.addWidget(self._build_list_panel())
         sp.addWidget(self._build_detail_panel())
-        sp.setSizes([400, 1000])
+        sp.setSizes([370, 860])
         sp.setStretchFactor(0, 1)
-        sp.setStretchFactor(1, 2)
+        sp.setStretchFactor(1, 3)
         rl.addWidget(sp, 1)
 
         self._build_statusbar(rl)
@@ -357,33 +385,32 @@ class MainWindow(QMainWindow):
         self._ov_progress_timer.setInterval(30)
         self._ov_progress_timer.timeout.connect(self._ov_tick)
 
-    # ── Sidebar ────────────────────────────────────────────────────────
+        # ── Sidebar ────────────────────────────────────────────────────────
     def _build_sidebar(self, ml):
         sb = QFrame()
-        sb.setObjectName("GlassSidebar")  # NEW: scoped style
-        sb.setFixedWidth(220)
+        sb.setObjectName("GlassSidebar")
+        sb.setAttribute(Qt.WA_StyledBackground, True)
+        sb.setFixedWidth(208)
         sb.setStyleSheet(
-            f"QFrame{{background:{C('sidebar')};border-right:1px solid {C('border')};}}"
+            f"QFrame#GlassSidebar{{background:{panel_bg('sidebar', 0.88)};border:none;border-right:1px solid {C('border')};}}"
         )
         self._sidebar_frame = sb
         sl = QVBoxLayout(sb)
-        sl.setContentsMargins(12, 16, 12, 16)
+        sl.setContentsMargins(12, 16, 12, 14)
         sl.setSpacing(2)
 
         # ── Logo / brand row ───────────────────────────────────────────
         logo_outer = QHBoxLayout()
         logo_outer.setSpacing(0)
-        logo_outer.setContentsMargins(0, 0, 0, 0)
+        logo_outer.setContentsMargins(4, 0, 4, 0)
 
-        # Gradient shield badge
         shield_lbl = QLabel()
-        shield_lbl.setFixedSize(36, 36)
+        shield_lbl.setFixedSize(34, 34)
         shield_lbl.setAttribute(Qt.WA_StyledBackground, True)
         shield_lbl.setAlignment(Qt.AlignCenter)
         self._logo_icon_lbl = shield_lbl
 
         def _paint_shield(lbl):
-            """Render the shield + M letter into the QLabel pixmap."""
             from PyQt5.QtCore import QByteArray
             from PyQt5.QtSvg import QSvgRenderer
 
@@ -395,17 +422,13 @@ class MainWindow(QMainWindow):
       <stop offset="0" stop-color="{acc}"/>
       <stop offset="1" stop-color="{ge}"/>
     </linearGradient>
-    <filter id="s">
-      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="{acc}" flood-opacity="0.35"/>
-    </filter>
   </defs>
-  <path d="M18 2 L32 8 L32 18 C32 26 25 31 18 34 C11 31 4 26 4 18 L4 8 Z"
-        fill="url(#g)" filter="url(#s)"/>
+  <path d="M18 2 L32 8 L32 18 C32 26 25 31 18 34 C11 31 4 26 4 18 L4 8 Z" fill="url(#g)"/>
   <text x="18" y="23" text-anchor="middle" font-family="system-ui,sans-serif"
-        font-size="13" font-weight="900" fill="#fff" letter-spacing="0">M</text>
+        font-size="13" font-weight="900" fill="#fff">M</text>
 </svg>"""
             renderer = QSvgRenderer(QByteArray(svg.encode()))
-            pm = QPixmap(36, 36)
+            pm = QPixmap(34, 34)
             pm.fill(Qt.transparent)
             p = QPainter(pm)
             p.setRenderHint(QPainter.Antialiasing)
@@ -415,56 +438,68 @@ class MainWindow(QMainWindow):
             lbl.setStyleSheet("background:transparent;border:none;")
 
         _paint_shield(shield_lbl)
-        self._paint_shield_fn = _paint_shield  # store for theme refresh
+        self._paint_shield_fn = _paint_shield
         logo_outer.addWidget(shield_lbl)
         logo_outer.addSpacing(10)
 
-        # Name + tagline column
         brand_col = QVBoxLayout()
         brand_col.setSpacing(0)
         brand_col.setContentsMargins(0, 0, 0, 0)
 
         lt = QLabel("MailShield")
         lt.setStyleSheet(
-            f"font-size:15px;font-weight:900;color:{C('text_primary')};"
-            f"letter-spacing:-0.3px;background:transparent;"
+            f"font-size:15px;font-weight:800;color:{C('text_primary')};"
+            f"letter-spacing:-0.3px;background:transparent;border:none;"
         )
         self._logo_title_lbl = lt
         brand_col.addWidget(lt)
 
-        tag = QLabel("Secure Email Intelligence")
+        tag = QLabel("Secure Mail")
         tag.setStyleSheet(
-            f"font-size:9px;font-weight:600;color:{C('accent')};"
-            f"letter-spacing:0.6px;background:transparent;"
+            f"font-size:10px;font-weight:600;color:{C('accent')};"
+            f"letter-spacing:0.4px;background:transparent;border:none;"
         )
         self._logo_tag_lbl = tag
         brand_col.addWidget(tag)
 
         logo_outer.addLayout(brand_col)
         logo_outer.addStretch()
-
-        lr = logo_outer
-        lr.addStretch()
-        sl.addLayout(lr)
+        sl.addLayout(logo_outer)
         sl.addSpacing(14)
 
-        # Compose button
+        # Outlook-style primary New Mail button with subtle shortcut badge
         cb = QPushButton()
-        self._compose_btn = cb
-        self._set_icon_btn(cb, "compose", "  Compose  (Ctrl+N)")
+        cb.setObjectName("ComposeBtn")
         cb.setFixedHeight(40)
-        cb.setStyleSheet(
-            f"QPushButton{{background:{C('accent')};color:#fff;"
-            f"border-radius:10px;font-weight:700;font-size:13px;"
-            f"text-align:left;padding-left:14px;}}"
-            f"QPushButton:hover{{background:{C('accent_hover')};}}"
+        cb.setCursor(Qt.PointingHandCursor)
+        cb_lay = QHBoxLayout(cb)
+        cb_lay.setContentsMargins(14, 0, 12, 0)
+        cb_lay.setSpacing(8)
+        self._compose_ic_lbl = QLabel()
+        self._compose_ic_lbl.setFixedSize(16, 16)
+        self._compose_ic_lbl.setStyleSheet("background:transparent;border:none;")
+        cb_lay.addWidget(self._compose_ic_lbl)
+        self._compose_txt_lbl = QLabel("New Mail")
+        self._compose_txt_lbl.setStyleSheet(
+            "color:#ffffff;font-size:13px;font-weight:700;background:transparent;border:none;"
         )
+        cb_lay.addWidget(self._compose_txt_lbl, 1)
+        self._compose_hint_lbl = QLabel(shortcut_hint("N"))
+        self._compose_hint_lbl.setStyleSheet(
+            "color:rgba(255,255,255,210);background:rgba(255,255,255,36);"
+            "border-radius:5px;padding:2px 6px;font-size:10px;font-weight:700;border:none;"
+        )
+        cb_lay.addWidget(self._compose_hint_lbl)
+        self._compose_btn = cb
+        self._style_compose_btn()
         cb.clicked.connect(lambda: self.compose())
         sl.addWidget(cb)
         sl.addSpacing(14)
 
         # Folder buttons
-        sl.addWidget(section_label("Folders"))
+        folders_hdr = section_label("Folders")
+        self._section_labels.append(folders_hdr)
+        sl.addWidget(folders_hdr)
         self._folder_btns: Dict[str, QToolButton] = {}
         for fid, flabel, icon in [
             ("INBOX", "Inbox", "inbox"),
@@ -478,7 +513,9 @@ class MainWindow(QMainWindow):
             sl.addWidget(btn)
 
         sl.addSpacing(12)
-        sl.addWidget(section_label("Accounts"))
+        accts_hdr = section_label("Accounts")
+        self._section_labels.append(accts_hdr)
+        sl.addWidget(accts_hdr)
 
         # Account buttons container (replaces QListWidget)
         self._acct_btn_container = QWidget()
@@ -515,15 +552,30 @@ class MainWindow(QMainWindow):
 
         for label, icon, fn in [
             ("Contacts", "contacts", self.show_contacts),
-            ("Settings  Ctrl+,", "settings", self.show_settings),
+            (f"Settings  ({shortcut_hint(',')})", "settings", self.show_settings),
         ]:
             btn = self._nav_btn_svg(
                 label.lower().split()[0], label, icon, checkable=False
             )
             btn.clicked.connect(fn)
+            self._utility_btns.append((btn, icon))
             sl.addWidget(btn)
 
         ml.addWidget(sb)
+
+    def _style_compose_btn(self):
+        if not getattr(self, "_compose_btn", None):
+            return
+        self._compose_btn.setStyleSheet(
+            f"QPushButton#ComposeBtn{{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+            f"stop:0 {C('accent')},stop:1 {C('gradient_end')});color:#fff;"
+            f"border:none;border-radius:10px;padding:0;}}"
+            f"QPushButton#ComposeBtn:hover{{background:{C('accent_hover')};}}"
+        )
+        if getattr(self, "_compose_ic_lbl", None):
+            ico = _make_themed_icon("compose", 16, "#ffffff")
+            if not ico.isNull():
+                self._compose_ic_lbl.setPixmap(ico.pixmap(16, 16))
 
     def _style_all_acct_btn(self):
         acc = C("accent")
@@ -532,7 +584,7 @@ class MainWindow(QMainWindow):
             f"border:none;border-radius:8px;font-size:12px;font-weight:500;"
             f"text-align:left;padding:0 8px;}}"
             f"QPushButton:hover{{background:{C('surface_elevated')};color:{C('text_primary')};}}"
-            f"QPushButton:checked{{background:{acc}1A;color:{acc};font-weight:700;}}"
+            f"QPushButton:checked{{background:{rgba(acc, 0.12)};color:{acc};font-weight:700;}}"
         )
 
     def _style_add_acct_btn(self):
@@ -541,32 +593,39 @@ class MainWindow(QMainWindow):
             f"QPushButton{{background:transparent;color:{C('text_muted')};"
             f"border:1px dashed {C('border')};border-radius:8px;"
             f"font-size:12px;font-weight:500;text-align:left;padding:0 10px;}}"
-            f"QPushButton:hover{{border-color:{acc};color:{acc};background:{acc}10;}}"
+            f"QPushButton:hover{{border-color:{acc};color:{acc};background:{rgba(acc, 0.08)};}}"
         )
 
     def _update_account_list_style(self):
         pass  # replaced by custom account buttons
+
+    def _style_nav_btn(self, btn: QToolButton, checked: bool = False):
+        icon = getattr(btn, "_icon_name", "")
+        if icon:
+            ico = _make_themed_icon(icon, 16, C("accent") if checked else C("text_secondary"))
+            if not ico.isNull():
+                btn.setIcon(ico)
+                btn.setIconSize(QSize(16, 16))
+        btn.setStyleSheet(
+            f"QToolButton{{text-align:left;padding-left:10px;border-radius:8px;border:none;"
+            f"border-left:3px solid transparent;font-size:13px;color:{C('text_secondary')};background:transparent;}}"
+            f"QToolButton:hover{{background:{C('card_hover')};color:{C('text_primary')};}}"
+            f"QToolButton:checked{{background:{rgba(C('accent'), 0.13)};color:{C('accent')};"
+            f"border-left:3px solid {C('accent')};font-weight:700;}}"
+        )
 
     def _nav_btn_svg(
         self, fid: str, label: str, icon: str, checkable: bool = True
     ) -> QToolButton:
         btn = QToolButton()
         btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        ico = _make_themed_icon(icon, 16)
-        if not ico.isNull():
-            btn.setIcon(ico)
-            btn.setIconSize(QSize(16, 16))
+        btn._icon_name = icon
         btn.setText(f"  {label}")
         btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         btn.setFixedHeight(36)
         btn.setCheckable(checkable)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setStyleSheet(
-            f"QToolButton{{text-align:left;padding-left:10px;border-radius:8px;"
-            f"font-size:13px;color:{C('text_secondary')};background:transparent;}}"
-            f"QToolButton:hover{{background:{C('card_hover')};}}"
-            f"QToolButton:checked{{background:{C('accent')}1A;color:{C('accent')};font-weight:700;}}"
-        )
+        self._style_nav_btn(btn, checked=False)
         if checkable and fid not in ("contacts", "settings"):
             btn.clicked.connect(lambda _, f=fid: self.switch_folder(f))
         return btn
@@ -626,61 +685,109 @@ class MainWindow(QMainWindow):
                 self.email_list.setItemWidget(item, nw)
                 break
 
-    # ── Toolbar (no account combo – replaced with current-account label) ─
+    # ── Toolbar (Outlook-style unified command bar) ─────────────────────
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "search_edit", None):
+            if ev.type() == QEvent.FocusIn:
+                self._search_focused = True
+                self._style_search_box()
+            elif ev.type() == QEvent.FocusOut:
+                self._search_focused = False
+                self._style_search_box()
+        return super().eventFilter(obj, ev)
+
+    def _style_search_box(self):
+        if not getattr(self, "_search_box", None):
+            return
+        bdr = C("accent") if self._search_focused else C("border")
+        bw = "1.5px" if self._search_focused else "1px"
+        bg = C("surface") if self._search_focused else C("surface_elevated")
+        self._search_box.setStyleSheet(
+            f"QFrame#SearchBox{{background:{bg};border:{bw} solid {bdr};border-radius:9px;}}"
+        )
+        if getattr(self, "_search_ic_lbl", None):
+            ico = _make_themed_icon("search", 15, C("accent") if self._search_focused else C("text_muted"))
+            if not ico.isNull():
+                self._search_ic_lbl.setPixmap(ico.pixmap(15, 15))
+        if getattr(self, "_search_hint_lbl", None):
+            self._search_hint_lbl.setStyleSheet(
+                f"color:{C('text_muted')};background:{C('surface')};border:1px solid {C('border')};"
+                f"border-radius:5px;padding:1px 6px;font-size:10px;font-weight:600;"
+            )
+        if hasattr(self, "search_edit"):
+            self.search_edit.setStyleSheet(
+                f"QLineEdit{{background:transparent;border:none;color:{C('text_primary')};"
+                f"font-size:13px;padding:0;}} QLineEdit:focus{{border:none;background:transparent;}}"
+            )
+
     def _build_toolbar(self, rl):
         tb = QFrame()
-        tb.setFixedHeight(58)
+        tb.setObjectName("ToolbarFrame")
+        tb.setAttribute(Qt.WA_StyledBackground, True)
+        tb.setFixedHeight(56)
         tb.setStyleSheet(
-            f"QFrame{{background:{C('surface')};border-bottom:1px solid {C('border')};}}"
+            f"QFrame#ToolbarFrame{{background:{panel_bg('surface', 0.88)};border:none;border-bottom:1px solid {C('border')};}}"
         )
         self._toolbar_frame = tb
         tl = QHBoxLayout(tb)
         tl.setContentsMargins(16, 8, 16, 8)
         tl.setSpacing(10)
 
-        # Current account indicator (read-only display, not a selector)
+        # Current account scope badge
         self._acct_indicator_lbl = QLabel("All Accounts")
         self._acct_indicator_lbl.setStyleSheet(
-            f"background:{C('surface_elevated')};color:{C('text_secondary')};"
-            f"border:1px solid {C('border')};border-radius:8px;"
-            f"padding:6px 14px;font-size:12px;font-weight:600;"
+            f"background:{rgba(C('accent'), 0.10)};color:{C('accent')};"
+            f"border:1px solid {rgba(C('accent'), 0.22)};border-radius:8px;"
+            f"padding:0 12px;font-size:12px;font-weight:700;"
         )
-        self._acct_indicator_lbl.setFixedHeight(38)
-        self._acct_indicator_lbl.setMinimumWidth(160)
+        self._acct_indicator_lbl.setFixedHeight(36)
         tl.addWidget(self._acct_indicator_lbl)
 
+        # Outlook-style icon-prefixed search box
+        sb_wrap = QFrame()
+        sb_wrap.setObjectName("SearchBox")
+        sb_wrap.setAttribute(Qt.WA_StyledBackground, True)
+        sb_wrap.setFixedHeight(36)
+        sb_wrap.setMinimumWidth(280)
+        sb_wrap.setMaximumWidth(460)
+        sbl = QHBoxLayout(sb_wrap)
+        sbl.setContentsMargins(10, 0, 8, 0)
+        sbl.setSpacing(8)
+        self._search_ic_lbl = QLabel()
+        self._search_ic_lbl.setFixedSize(16, 16)
+        self._search_ic_lbl.setStyleSheet("background:transparent;border:none;")
+        sbl.addWidget(self._search_ic_lbl)
+
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search emails…   Ctrl+F")
-        self.search_edit.setMinimumWidth(300)
-        self.search_edit.setMinimumHeight(38)
+        self.search_edit.setPlaceholderText("Search mail, senders, subjects…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.installEventFilter(self)
         self.search_edit.textChanged.connect(self._on_search)
-        tl.addWidget(self.search_edit)
+        sbl.addWidget(self.search_edit, 1)
+
+        self._search_hint_lbl = QLabel(shortcut_hint("F"))
+        sbl.addWidget(self._search_hint_lbl)
+        self._search_box = sb_wrap
+        self._style_search_box()
+        tl.addWidget(sb_wrap, 1)
         tl.addStretch()
 
         self._toolbar_btns = []
-        self._toolbar_btn_icons: list = (
-            []
-        )  # (btn, icon_name) for re-coloring on theme change
+        self._toolbar_btn_icons: list = []
         for label, tip, icon, fn in [
-            (
-                "Refresh",
-                "Refresh & re-analyse risks  Ctrl+R",
-                "sync",
-                self._refresh_and_reanalyse,
-            ),
-            ("Sync", "Sync from server  F5", "sync", self.start_sync),
+            ("Refresh", f"Refresh & re-analyse risks  ({shortcut_hint('R')})", "sync", self._refresh_and_reanalyse),
+            ("Sync", "Sync from server  (F5)", "download", self.start_sync),
             ("Security", "Security overview", "security", self.show_security_dashboard),
         ]:
             btn = QPushButton()
-            ico = _make_themed_icon(
-                icon, 16, C("text")
-            )  # theme-adaptive, NOT hardcoded white
+            ico = _make_themed_icon(icon, 15, C("text"))
             if not ico.isNull():
                 btn.setIcon(ico)
-                btn.setIconSize(QSize(16, 16))
+                btn.setIconSize(QSize(15, 15))
             btn.setText(f"  {label}")
             btn.setToolTip(tip)
-            btn.setMinimumHeight(38)
+            btn.setFixedHeight(36)
+            btn.setCursor(Qt.PointingHandCursor)
             self._apply_toolbar_btn_style(btn)
             btn.clicked.connect(fn)
             tl.addWidget(btn)
@@ -695,17 +802,42 @@ class MainWindow(QMainWindow):
             f"QPushButton{{background:{C('surface_elevated')};color:{C('text')};"
             f"border:1px solid {C('border')};border-radius:8px;"
             f"padding:6px 16px;font-size:13px;font-weight:600;min-height:36px;}}"
-            f"QPushButton:hover{{background:{C('accent')}1A;color:{C('accent')};"
-            f"border:1px solid {C('accent')}55;}}"
-            f"QPushButton:pressed{{background:{C('accent')}30;}}"
+            f"QPushButton:hover{{background:{rgba(C('accent'), 0.12)};color:{C('accent')};"
+            f"border:1px solid {rgba(C('accent'), 0.35)};}}"
+            f"QPushButton:pressed{{background:{rgba(C('accent'), 0.20)};}}"
         )
 
     # ── List panel ──────────────────────────────────────────────────────
+    def _style_filter_btns(self):
+        acc = C("accent")
+        for key, btn in getattr(self, "_filter_btns", {}).items():
+            active = self._list_filter == key
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton{{background:{rgba(acc, 0.14)};color:{acc};"
+                    f"border:1px solid {rgba(acc, 0.30)};border-radius:6px;"
+                    f"padding:3px 10px;font-size:11px;font-weight:700;min-height:0;}}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton{{background:transparent;color:{C('text_muted')};"
+                    f"border:1px solid transparent;border-radius:6px;"
+                    f"padding:3px 10px;font-size:11px;font-weight:600;min-height:0;}}"
+                    f"QPushButton:hover{{background:{C('surface_elevated')};color:{C('text_primary')};}}"
+                )
+
+    def _set_list_filter(self, key: str):
+        self._list_filter = key
+        self._style_filter_btns()
+        self.refresh_email_list()
+
     def _build_list_panel(self):
         panel = QFrame()
-        panel.setObjectName("ListPanel")  # NEW
+        panel.setObjectName("ListPanel")
+        panel.setMinimumWidth(290)
+        panel.setAttribute(Qt.WA_StyledBackground, True)
         panel.setStyleSheet(
-            f"QFrame{{background:{C('surface')};border-right:1px solid {C('border')};}}"
+            f"QFrame#ListPanel{{background:{panel_bg('surface', 0.86)};border:none;border-right:1px solid {C('border')};}}"
         )
         self._list_panel_frame = panel
         l = QVBoxLayout(panel)
@@ -713,64 +845,87 @@ class MainWindow(QMainWindow):
         l.setSpacing(0)
 
         self.folder_title_bar = QFrame()
-        self.folder_title_bar.setFixedHeight(42)
+        self.folder_title_bar.setObjectName("FolderTitleBar")
+        self.folder_title_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.folder_title_bar.setFixedHeight(44)
         self.folder_title_bar.setStyleSheet(
-            f"background:{C('surface')};border-bottom:1px solid {C('border')};"
+            f"QFrame#FolderTitleBar{{background:transparent;border:none;border-bottom:1px solid {C('border')};}}"
         )
         self._folder_title_bar_frame = self.folder_title_bar
         ftl = QHBoxLayout(self.folder_title_bar)
-        ftl.setContentsMargins(16, 0, 16, 0)
+        ftl.setContentsMargins(14, 0, 12, 0)
+        ftl.setSpacing(6)
         self.folder_title_lbl = QLabel("Inbox")
         self.folder_title_lbl.setStyleSheet(
-            f"font-size:15px;font-weight:700;color:{C('text_primary')};"
+            f"font-size:15px;font-weight:700;color:{C('text_primary')};background:transparent;border:none;"
         )
-        self.email_count_lbl = QLabel("")
+        self.email_count_lbl = QLabel("0")
         self.email_count_lbl.setStyleSheet(
-            f"font-size:11px;color:{C('text_muted')};"
+            f"font-size:11px;color:{C('text_muted')};border:none;"
             f"background:{C('surface_elevated')};border-radius:8px;padding:2px 8px;"
         )
         ftl.addWidget(self.folder_title_lbl)
-        ftl.addStretch()
         ftl.addWidget(self.email_count_lbl)
+        ftl.addStretch()
+
+        self._filter_btns = {}
+        for fkey, flabel in (("all", "All"), ("unread", "Unread"), ("risky", "Risky")):
+            fb = QPushButton(flabel)
+            fb.setCursor(Qt.PointingHandCursor)
+            fb.clicked.connect(lambda _, k=fkey: self._set_list_filter(k))
+            self._filter_btns[fkey] = fb
+            ftl.addWidget(fb)
+        self._style_filter_btns()
         l.addWidget(self.folder_title_bar)
 
         self._list_stack = QStackedWidget()
         self.email_list = QListWidget()
-        self.email_list.setObjectName("EmailList")  # NEW
+        self.email_list.setObjectName("EmailList")
         self.email_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.email_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.email_list.setSpacing(0)
         self.email_list.setUniformItemSizes(False)
         self.email_list.itemClicked.connect(self._on_email_selected)
         self._list_stack.addWidget(self.email_list)
-        self._list_stack.addWidget(
-            EmptyState("✉", "No emails here", "Sync or switch folders.")
+        self._list_empty_state = EmptyState(
+            "✉", "No emails here", "Sync or switch folders.", icon_name="inbox"
         )
+        self._list_stack.addWidget(self._list_empty_state)
         l.addWidget(self._list_stack, 1)
         return panel
 
     # ── Detail panel ───────────────────────────────────────────────────
     def _build_detail_panel(self):
         panel = QFrame()
-        panel.setObjectName("DetailPanel")  # NEW
-        panel.setStyleSheet(f"background:{C('bg')};")
+        panel.setObjectName("DetailPanel")
+        panel.setMinimumWidth(420)
+        panel.setAttribute(Qt.WA_StyledBackground, True)
+        panel.setStyleSheet(
+            f"QFrame#DetailPanel{{background:{panel_bg('bg', 0.78)};border:none;}}"
+        )
         self._detail_panel_frame = panel
         l = QVBoxLayout(panel)
         l.setContentsMargins(0, 0, 0, 0)
         l.setSpacing(0)
 
         self.detail_stack = QStackedWidget()
-        self.detail_stack.addWidget(
-            EmptyState("M", "Select an email to read", "Press Ctrl+N to compose.")
+        self._detail_empty_state = EmptyState(
+            "✉",
+            "Select an email to read",
+            f"Press {shortcut_hint('N')} to compose a new message.",
+            icon_name="inbox",
         )
+        self.detail_stack.addWidget(self._detail_empty_state)
         self.web_view = QWebEngineView()
         ws = self.web_view.settings()
         ws.setAttribute(QWebEngineSettings.JavascriptEnabled, True)
         ws.setAttribute(QWebEngineSettings.LocalContentCanAccessRemoteUrls, False)
         ws.setAttribute(QWebEngineSettings.AutoLoadImages, True)
 
-        # MailWebPage intercepts action: protocol and blocks external URLs
         self.web_page = MailWebPage(self)
+        self.web_page.setBackgroundColor(
+            Qt.transparent if has_bg_image() else QColor(C("bg"))
+        )
         self.web_view.setPage(self.web_page)
         self.web_page.linkHovered.connect(self._on_link_hovered)
 
@@ -781,35 +936,47 @@ class MainWindow(QMainWindow):
     # ── Status bar ──────────────────────────────────────────────────────
     def _build_statusbar(self, rl):
         sb = QFrame()
-        sb.setFixedHeight(30)
+        sb.setObjectName("StatusBarFrame")
+        sb.setAttribute(Qt.WA_StyledBackground, True)
+        sb.setFixedHeight(28)
         sb.setStyleSheet(
-            f"QFrame{{background:{C('surface')};border-top:1px solid {C('border')};}}"
+            f"QFrame#StatusBarFrame{{background:{panel_bg('surface', 0.88)};border:none;border-top:1px solid {C('border')};}}"
         )
         self._statusbar_frame = sb
         sl = QHBoxLayout(sb)
         sl.setContentsMargins(16, 0, 16, 0)
-        sl.setSpacing(12)
+        sl.setSpacing(8)
         self.status_lbl = QLabel("Ready")
-        self.status_lbl.setStyleSheet(f"color:{C('text_muted')};font-size:11px;")
-        sl.addWidget(self.status_lbl)
-        sl.addWidget(
-            QLabel(
-                self.user.get("username", ""),
-                styleSheet=f"color:{C('text_muted')};font-size:11px;",
-            )
+        self.status_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.status_lbl.setStyleSheet(
+            f"color:{C('text_muted')};font-size:11px;background:transparent;border:none;"
         )
-        sl.addStretch()
+        sl.addWidget(self.status_lbl, 1)
+
         self.sync_progress = QProgressBar()
-        self.sync_progress.setMaximumWidth(200)
+        self.sync_progress.setMaximumWidth(180)
         self.sync_progress.setFixedHeight(4)
         self.sync_progress.setTextVisible(False)
         self.sync_progress.setVisible(False)
         sl.addWidget(self.sync_progress)
+
         self.sync_lbl = QLabel("")
         self.sync_lbl.setStyleSheet(
-            f"color:{C('accent')};font-size:11px;font-weight:600;"
+            f"color:{C('accent')};font-size:11px;font-weight:600;background:transparent;border:none;"
         )
         sl.addWidget(self.sync_lbl)
+
+        self._status_sep_lbl = QLabel("·")
+        self._status_sep_lbl.setStyleSheet(
+            f"color:{C('border')};font-size:12px;background:transparent;border:none;"
+        )
+        sl.addWidget(self._status_sep_lbl)
+
+        self._status_user_lbl = QLabel(self.user.get("username", ""))
+        self._status_user_lbl.setStyleSheet(
+            f"color:{C('text_secondary')};font-size:11px;font-weight:600;background:transparent;border:none;"
+        )
+        sl.addWidget(self._status_user_lbl)
         rl.addWidget(sb)
 
     # ── Accounts ────────────────────────────────────────────────────────
@@ -855,6 +1022,7 @@ class MainWindow(QMainWindow):
         finally:
             # Refresh the list whether we got data or not
             self.refresh_email_list()
+            QTimer.singleShot(900, lambda: self._reanalyse_all_visible(silent=True))
 
     def _rebuild_account_buttons(self):
         from utils import avatar_color
@@ -921,10 +1089,10 @@ class MainWindow(QMainWindow):
         acc = C("accent")
         if selected:
             btn.setStyleSheet(
-                f"QPushButton{{background:{acc}1A;color:{acc};border:none;"
+                f"QPushButton{{background:{rgba(acc, 0.12)};color:{acc};border:none;"
                 f"border-radius:8px;font-size:12px;font-weight:700;"
                 f"text-align:left;padding:0 8px;}}"
-                f"QPushButton:hover{{background:{acc}28;}}"
+                f"QPushButton:hover{{background:{rgba(acc, 0.18)};}}"
             )
         else:
             btn.setStyleSheet(
@@ -946,7 +1114,9 @@ class MainWindow(QMainWindow):
         # Always default to INBOX when switching accounts
         self.current_folder = "INBOX"
         for fid, fb in self._folder_btns.items():
-            fb.setChecked(fid == "INBOX")
+            checked = fid == "INBOX"
+            fb.setChecked(checked)
+            self._style_nav_btn(fb, checked)
         self.folder_title_lbl.setText("Inbox")
         self.refresh_email_list()
 
@@ -966,7 +1136,9 @@ class MainWindow(QMainWindow):
 
     def switch_folder(self, folder: str):
         for fid, btn in self._folder_btns.items():
-            btn.setChecked(fid == folder)
+            checked = fid == folder
+            btn.setChecked(checked)
+            self._style_nav_btn(btn, checked)
         nm = {
             "INBOX": "Inbox",
             "starred": "Starred",
@@ -1109,6 +1281,15 @@ class MainWindow(QMainWindow):
                 or q in (e.snippet or "").lower()
             ]
 
+        if self._list_filter == "unread":
+            emails = [e for e in emails if not getattr(e, "is_read", False)]
+        elif self._list_filter == "risky":
+            emails = [
+                e
+                for e in emails
+                if getattr(e, "security_risk", "safe") in ("suspicious", "dangerous")
+            ]
+
         return emails
 
     def _render_batch(self):
@@ -1120,6 +1301,8 @@ class MainWindow(QMainWindow):
             item.setSizeHint(widget.sizeHint())
             self.email_list.addItem(item)
             self.email_list.setItemWidget(item, widget)
+            if self._selected_email_id and em.id == self._selected_email_id:
+                self.email_list.setCurrentItem(item)
 
         self._batch_idx += self._LIST_BATCH
         if self._batch_idx < len(self._batch_emails):
@@ -1134,13 +1317,12 @@ class MainWindow(QMainWindow):
         if not w:
             return
         em = w.email
+        self._selected_email_id = em.id
         if not em.is_read:
             try:
                 email_svc.mark_read([em.id], True)
                 em.is_read = True
-                nw = EmailListItem(em)
-                item.setSizeHint(nw.sizeHint())
-                self.email_list.setItemWidget(item, nw)
+                w.refresh_theme()
             except Exception as e:
                 log.error(f"mark_read: {e}")
         self._start_analysis(em)
@@ -1448,16 +1630,12 @@ class MainWindow(QMainWindow):
 
     def _toggle_details_panel(self):
         js = """
-        var p = document.getElementById('details-panel');
+        var p = document.getElementById('security-details');
         var btn = document.getElementById('details-toggle-btn');
         if(p){
-            if(p.style.display === 'none' || p.style.display === ''){
-                p.style.display = 'block';
-                if(btn) btn.innerText = '▲ Hide Details';
-            } else {
-                p.style.display = 'none';
-                if(btn) btn.innerText = '▼ See Full Details';
-            }
+            var open = (p.style.display === 'none' || p.style.display === '');
+            p.style.display = open ? 'block' : 'none';
+            if(btn) btn.innerText = open ? 'Hide Details ▲' : 'Details ▾';
         }
         """
         self.web_view.page().runJavaScript(js)
@@ -1494,129 +1672,48 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("Deep ML analysis running…")
 
     def _show_deep_loading_ui(self, email: "EmailMsg"):
-        """Replace the security panel with the deep analysis loading screen."""
-        acc = C("accent")
-        bg = C("bg")
-        surf = C("surface")
-        bdr = C("border")
-        txt = C("text_primary")
-        muted = C("text_muted")
-
-        stages = DeepAnalysisWorker.STAGES
-        steps_html = ""
-        for i, (label, _) in enumerate(stages):
-            steps_html += f"""
-            <div class="step pending" id="step-{i}">
-              <span class="step-icon">○</span>
-              <span class="step-label">{label}</span>
-            </div>"""
-
-        loading_html = f"""<!DOCTYPE html>
-<html>
-<head><meta charset="UTF-8">
-<style>
-  body {{
-    font-family: {FONT_FAMILY_CSS};
-    background: {bg}; color: {txt};
-    margin: 0; padding: 32px 24px;
-    display: flex; flex-direction: column; align-items: center;
-  }}
-  .header {{
-    text-align: center; margin-bottom: 32px;
-  }}
-  .shield-icon {{
-    font-size: 52px; display: block; margin-bottom: 12px;
-    animation: pulse 1.8s ease-in-out infinite;
-  }}
-  @keyframes pulse {{
-    0%,100% {{ opacity:1; transform: scale(1); }}
-    50% {{ opacity:.7; transform: scale(.95); }}
-  }}
-  h2 {{ margin:8px 0 4px; font-size:22px; color:{txt}; }}
-  .subtitle {{ color:{muted}; font-size:13px; margin:0; }}
-  .steps-box {{
-    background:{surf}; border:1px solid {bdr};
-    border-radius:16px; padding:24px 28px;
-    width:100%; max-width:480px; margin-bottom:24px;
-  }}
-  .step {{
-    display:flex; align-items:center; gap:12px;
-    padding:10px 0; border-bottom:1px solid {bdr};
-    font-size:13px;
-  }}
-  .step:last-child {{ border-bottom:none; }}
-  .step-icon {{ font-size:16px; width:20px; text-align:center; }}
-  .step.done {{ color:{C('success')}; }}
-  .step.done .step-icon::after {{ content:"✓"; }}
-  .step.running {{ color:{acc}; font-weight:600; }}
-  .step.running .step-icon {{ animation: spin 0.8s linear infinite; }}
-  .step.pending {{ color:{muted}; }}
-  @keyframes spin {{
-    from {{ transform: rotate(0deg); }}
-    to   {{ transform: rotate(360deg); }}
-  }}
-  .progress-track {{
-    width:100%; max-width:480px;
-    background:{bdr}; border-radius:8px; height:8px; margin-bottom:10px;
-    overflow:hidden;
-  }}
-  .progress-fill {{
-    height:100%; border-radius:8px;
-    background: linear-gradient(90deg, {acc}, {C('gradient_end')});
-    transition: width 0.4s ease;
-    width: 0%;
-  }}
-  .progress-text {{ color:{muted}; font-size:12px; }}
-</style>
-</head>
-<body>
-<div class="header">
-  <span class="shield-icon">🛡️</span>
-  <h2>Deep ML Analysis</h2>
-  <p class="subtitle">Running advanced threat detection on <b>{html_lib.escape(email.subject or '(No Subject)')[:60]}</b></p>
-</div>
-<div class="steps-box">
-  {steps_html}
-</div>
-<div class="progress-track">
-  <div class="progress-fill" id="progress-fill" style="width:0%"></div>
-</div>
-<p class="progress-text" id="progress-text">Starting analysis…</p>
-</body>
-</html>"""
-        self.web_view.setHtml(loading_html, QUrl("about:blank"))
+        """Render the sleek in-place Deep Scan progress strip inside the Outlook reader."""
+        combined = self.analysis_cache.get(email.id)
+        if not combined:
+            normal = normal_analysis(email)
+            combined = {
+                "normal": normal,
+                "deep": None,
+                "final_score": normal["score"],
+                "risk": normal["risk"],
+                "reasons": normal["reasons"],
+                "scores": normal.get("scores", {}),
+                "need_deep": normal.get("need_deep", False),
+                "detected_links": normal.get("detected_links", []),
+                "detected_js": normal.get("detected_js", []),
+                "detected_buttons": normal.get("detected_buttons", []),
+                "detected_forms": normal.get("detected_forms", []),
+                "keyword_contexts": normal.get("keyword_contexts", []),
+                "auth_headers": normal.get("auth_headers", {}),
+            }
+            self.analysis_cache[email.id] = combined
+        self._display_analysis(combined, deep_scanning=True)
 
     @pyqtSlot(str, int)
     def _on_deep_progress(self, stage: str, percent: int):
         self.status_lbl.setText(f"Deep analysis: {stage} ({percent}%)")
         stages = DeepAnalysisWorker.STAGES
-        # Find which step index is current based on percent
         current_idx = 0
         for i, (_, p) in enumerate(stages):
             if percent >= p:
                 current_idx = i
 
-        js_parts = []
+        safe_stage = stage.replace("'", "\\'")
+        js_parts = [
+            f"st=document.getElementById('deep-scan-stage');if(st)st.innerText='{safe_stage}';",
+            f"sp=document.getElementById('deep-scan-pct');if(sp)sp.innerText='{percent}%';",
+            f"sf=document.getElementById('deep-scan-fill');if(sf)sf.style.width='{percent}%';",
+        ]
         for i in range(len(stages)):
-            if i < current_idx:
-                js_parts.append(
-                    f"s=document.getElementById('step-{i}');if(s){{s.className='step done';}}"
-                )
-            elif i == current_idx:
-                js_parts.append(
-                    f"s=document.getElementById('step-{i}');if(s){{s.className='step running';s.querySelector('.step-icon').textContent='⟳';}}"
-                )
-            else:
-                js_parts.append(
-                    f"s=document.getElementById('step-{i}');if(s){{s.className='step pending';}}"
-                )
-
-        js_parts.append(
-            f"f=document.getElementById('progress-fill');if(f)f.style.width='{percent}%';"
-        )
-        js_parts.append(
-            f"t=document.getElementById('progress-text');if(t)t.innerText='{stage} — {percent}% complete';"
-        )
+            cls = "done" if i < current_idx else ("running" if i == current_idx else "pending")
+            js_parts.append(
+                f"d=document.getElementById('deep-step-{i}');if(d)d.className='scan-dot {cls}';"
+            )
         self.web_view.page().runJavaScript("\n".join(js_parts))
 
     @pyqtSlot(str, dict)
@@ -1632,9 +1729,12 @@ class MainWindow(QMainWindow):
         else:
             final_score = normal_score
         combined["final_score"] = final_score
-        if final_score > 0.70:
+        from security_engine import _thresholds_for_sensitivity
+
+        susp_th, dang_th = _thresholds_for_sensitivity()
+        if final_score > dang_th:
             combined["risk"] = "dangerous"
-        elif final_score > 0.35:
+        elif final_score > susp_th:
             combined["risk"] = "suspicious"
         else:
             combined["risk"] = "safe"
@@ -1661,14 +1761,16 @@ class MainWindow(QMainWindow):
         if self._current_email and self._current_email.id == email_id:
             self._display_analysis(combined)
 
-    # ── Display Analysis (beautiful HTML) ─────────────────────────────
-    def _display_analysis(self, combined: dict):
+    # ── Display Analysis (Minimal Outlook Reader + Always-Compact Security Strip) ─
+    def _display_analysis(self, combined: dict, deep_scanning: bool = False):
         email = self._current_email
         if not email:
             return
 
+        from utils import avatar_color
+
         final_score = combined["final_score"] * 100
-        risk = combined["risk"]
+        risk = combined.get("risk", "safe")
         scores = combined.get("scores", {})
         reasons = combined.get("reasons", [])
         deep = combined.get("deep")
@@ -1677,24 +1779,11 @@ class MainWindow(QMainWindow):
         btn_findings = combined.get("detected_buttons", [])
         form_findings = combined.get("detected_forms", [])
         kw_contexts = combined.get("keyword_contexts", [])
-
-        # Colours
-        if final_score < 30:
-            risk_color = "#22c55e"
-            risk_text = "SAFE"
-            risk_bg = "#22c55e18"
-        elif final_score < 70:
-            risk_color = "#f59e0b"
-            risk_text = "SUSPICIOUS"
-            risk_bg = "#f59e0b18"
-        else:
-            risk_color = "#ef4444"
-            risk_text = "PHISHING"
-            risk_bg = "#ef444418"
+        auth_headers = combined.get("auth_headers") or {"spf": "none", "dkim": "none", "dmarc": "none"}
 
         acc = C("accent")
-        bg = C("bg")
-        surf = C("surface")
+        bg = "transparent" if has_bg_image() else C("bg")
+        surf = panel_bg("surface", 0.92) if has_bg_image() else C("surface")
         surfe = C("surface_elevated")
         bdr = C("border")
         txt = C("text_primary")
@@ -1704,21 +1793,42 @@ class MainWindow(QMainWindow):
         warn = C("warning")
         dang = C("danger")
 
+        if risk == "safe":
+            risk_color = succ
+            risk_text = "SAFE"
+            risk_icon = self._svg_inline("shield-check", succ, 15)
+        elif risk == "suspicious":
+            risk_color = warn
+            risk_text = "SUSPICIOUS"
+            risk_icon = self._svg_inline("shield-alert", warn, 15)
+        else:
+            risk_color = dang
+            risk_text = "PHISHING"
+            risk_icon = self._svg_inline("shield-alert", dang, 15)
+
+        # Always start compact by default (even when suspicious/dangerous); user expands on click
+        details_display = "none"
+        toggle_label = "Details ▾"
         email_id_safe = html_lib.escape(email.id)
 
-        # ── Score ring (SVG gauge) ─────────────────────────────────────
-        angle = int(final_score * 2.52)  # 252 = circumference of circle r=40
+        sender_disp = email.from_name or email.from_email or "Unknown"
+        sender_initial = html_lib.escape((sender_disp.strip()[:1] or "?").upper())
+        sender_col = avatar_color(sender_disp)
+
+        # ── Score ring (SVG gauge, starts cleanly at 12 o'clock) ────────
+        circ = 251.3
+        dash = max(0.0, min(final_score, 100.0)) / 100.0 * circ
         gauge_svg = f"""
-        <svg width="100" height="100" viewBox="0 0 100 100">
+        <svg width="82" height="82" viewBox="0 0 100 100" style="flex-shrink:0;">
           <circle cx="50" cy="50" r="40" fill="none" stroke="{bdr}" stroke-width="8"/>
           <circle cx="50" cy="50" r="40" fill="none" stroke="{risk_color}" stroke-width="8"
-            stroke-dasharray="{angle} 252" stroke-dashoffset="63"
+            stroke-dasharray="{dash:.1f} {circ:.1f}"
             stroke-linecap="round" transform="rotate(-90 50 50)"/>
           <text x="50" y="46" text-anchor="middle" dominant-baseline="middle"
             fill="{risk_color}" font-size="18" font-weight="800"
             font-family="{FONT_FAMILY_CSS}">{final_score:.0f}%</text>
-          <text x="50" y="62" text-anchor="middle" dominant-baseline="middle"
-            fill="{muted}" font-size="9"
+          <text x="50" y="64" text-anchor="middle" dominant-baseline="middle"
+            fill="{muted}" font-size="9" font-weight="700"
             font-family="{FONT_FAMILY_CSS}">{risk_text}</text>
         </svg>"""
 
@@ -1732,66 +1842,99 @@ class MainWindow(QMainWindow):
                 <div class="bar-fill" style="width:{pct:.0f}%;background:{color};"></div>
               </div>
               <span class="cat-pts" style="color:{color if score else muted}">
-                {'+' if score else ''}{score} pts
+                {'+' if score else ''}{score}
               </span>
             </div>"""
 
         cats_html = (
             bar_html("URL Risk", scores.get("url_risk", 0), 100, dang)
-            + bar_html("Keywords", scores.get("keyword_risk", 0), 100, warn)
             + bar_html("Sender", scores.get("sender_risk", 0), 100, warn)
-            + bar_html("Hidden Links", scores.get("hidden_links", 0), 20, dang)
-            + bar_html("JavaScript", scores.get("js_risk", 0), 30, dang)
-            + bar_html("Forms", scores.get("form_risk", 0), 40, dang)
-            + bar_html("Base64 Content", scores.get("base64_risk", 0), 20, muted)
+            + bar_html("Keywords", scores.get("keyword_risk", 0), 100, warn)
+            + bar_html("Behavioral", scores.get("behavioral", 0), 100, dang)
+            + bar_html("Forms / JS", min(scores.get("form_risk", 0) + scores.get("js_risk", 0), 100), 100, dang)
+            + bar_html("Attachments", scores.get("attachment_risk", 0), 100, warn)
+            + bar_html("Obfuscation", min(scores.get("hidden_links", 0) + scores.get("obfuscation", 0) + scores.get("base64_risk", 0), 100), 100, muted)
         )
 
         # ── Risk reasons ───────────────────────────────────────────────
         reasons_html = ""
         for r in reasons[:8]:
-            reasons_html += f'<div class="reason-item">⚠ {html_lib.escape(r)}</div>'
+            reasons_html += f'<div class="reason-item">{self._svg_inline("shield-alert", warn, 13)}<span>{html_lib.escape(r)}</span></div>'
         if not reasons_html:
-            reasons_html = f'<div class="reason-item" style="color:{succ}">✓ No suspicious patterns detected</div>'
+            reasons_html = f'<div class="reason-item" style="color:{succ};">{self._svg_inline("shield-check", succ, 13)}<span>No suspicious patterns detected</span></div>'
 
-        # ── Deep analysis section ──────────────────────────────────────
+        if reasons:
+            summary_line = html_lib.escape(reasons[0])
+            if len(reasons) > 1:
+                summary_line += f" <span style='color:{muted};'>(+{len(reasons)-1} more)</span>"
+        else:
+            summary_line = "No phishing indicators found"
+
+        # ── Redesigned Deep ML analytics panel (inside expandable drawer) ─
+        _FEAT_LABELS = {
+            "domain_rep_score": ("Domain Reputation", dang),
+            "link_mismatch_score": ("Link Deception", dang),
+            "keyword_vector": ("Language & Lure Signals", warn),
+            "lookalike_flag": ("Brand Lookalike", dang),
+            "sender_mismatch_score": ("Sender Authenticity Risk", warn),
+            "behavioral_score": ("Behavioral Risk", dang),
+            "form_cred_score": ("Credential Form Risk", dang),
+            "attachment_risk_score": ("Attachment Risk", warn),
+            "tunnel_domain_flag": ("Tunnel Infrastructure", dang),
+            "homograph_flag": ("IDN / Homograph Risk", dang),
+            "auth_fail_score": ("Auth Header Failure", dang),
+            "same_org_clean": ("Verified Same-Org Trust", succ),
+            "auth_pass_bonus": ("SPF / DKIM / DMARC Pass", succ),
+            "url_entropy": ("URL Entropy", muted),
+            "html_complexity": ("HTML Structure", muted),
+        }
         if deep and "score" in deep:
             ml_pct = deep["score"] * 100
             conf = deep.get("confidence", 0) * 100
+            ml_col = dang if ml_pct >= 70 else (warn if ml_pct >= 35 else succ)
+            top_feats = sorted(
+                ((k, float(v)) for k, v in (deep.get("features") or {}).items() if float(v) > 0),
+                key=lambda x: x[1],
+                reverse=True,
+            )[:5]
+            driver_bars = ""
+            for fk, fv in top_feats:
+                lbl, fcol = _FEAT_LABELS.get(fk, (fk.replace("_", " ").title(), acc))
+                wpct = min(fv * 100.0, 100.0)
+                driver_bars += f"""
+                <div class="cat-row" style="margin-bottom:5px;">
+                  <span class="cat-label" style="min-width:148px;font-size:11px;">{html_lib.escape(lbl)}</span>
+                  <div class="bar-track"><div class="bar-fill" style="width:{wpct:.0f}%;background:{fcol};"></div></div>
+                  <span class="cat-pts" style="color:{fcol};font-size:10px;">{wpct:.0f}%</span>
+                </div>"""
+            if not driver_bars:
+                driver_bars = f'<div style="font-size:11px;color:{succ};">All neural threat signals are near baseline zero.</div>'
             deep_section = f"""
-            <div class="section-card deep-card">
-              <div class="sec-title">🤖 Deep ML Analysis</div>
-              <div style="display:flex;gap:20px;align-items:center;">
-                <div>
-                  <div style="font-size:28px;font-weight:800;color:{risk_color};">{ml_pct:.0f}%</div>
-                  <div style="color:{muted};font-size:11px;">ML Risk Score</div>
-                </div>
-                <div>
-                  <div style="font-size:28px;font-weight:800;color:{acc};">{conf:.0f}%</div>
-                  <div style="color:{muted};font-size:11px;">Confidence</div>
-                </div>
-                <div style="flex:1">
-                  <div style="font-size:11px;color:{muted};margin-bottom:4px;">Model: {deep.get('model_used','N/A')}</div>
-                  {''.join(f'<div style="font-size:11px;color:{muted};">• {k}: {v:.2f}</div>'
-                           for k,v in (deep.get('features') or {}).items())[:3]}
-                </div>
+            <div class="deep-card">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+                <span class="sub-title" style="margin:0;">Deep ML Telemetry</span>
+                <span class="tech-badge" style="color:{acc};border-color:{acc}44;background:{acc}14;font-size:10px;">{html_lib.escape(deep.get('model_used', 'DeepNet'))}</span>
               </div>
-            </div>"""
-        elif combined.get("need_deep"):
-            deep_section = f"""
-            <div class="section-card" style="text-align:center;padding:16px;">
-              <div class="sec-title">🤖 Advanced Analysis Available</div>
-              <p style="color:{muted};font-size:12px;margin:8px 0 14px;">
-                This email scored high enough to warrant deep ML analysis.
-              </p>
-              <a href="action:deep_analysis:{email_id_safe}" class="btn-primary">
-                🔬 Run Deep Analysis
-              </a>
+              <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;">
+                <div style="min-width:118px;display:flex;flex-direction:column;gap:8px;padding-right:14px;border-right:1px solid {bdr};">
+                  <div>
+                    <div style="font-size:22px;font-weight:800;color:{ml_col};line-height:1;">{ml_pct:.0f}%</div>
+                    <div style="color:{muted};font-size:10px;margin-top:2px;">ML Threat Score</div>
+                  </div>
+                  <div>
+                    <div style="display:flex;justify-content:space-between;font-size:10px;color:{txts};margin-bottom:3px;">
+                      <span>Confidence</span><b style="color:{acc};">{conf:.0f}%</b>
+                    </div>
+                    <div class="bar-track" style="height:4px;"><div class="bar-fill" style="width:{conf:.0f}%;background:{acc};"></div></div>
+                  </div>
+                </div>
+                <div style="flex:1;min-width:220px;">{driver_bars}</div>
+              </div>
             </div>"""
         else:
             deep_section = ""
 
-        # ── Expandable details ─────────────────────────────────────────
-        # Links table
+        # ── Links table ────────────────────────────────────────────────
         if links:
             link_rows = ""
             for lnk in links[:15]:
@@ -1801,27 +1944,28 @@ class MainWindow(QMainWindow):
                     else warn if lnk["risk_level"] == "suspicious" else succ
                 )
                 ll = lnk["risk_level"].upper()[:4]
-                url_disp = html_lib.escape(lnk["url"][:70])
-                domain = html_lib.escape(lnk["domain"])
-                flags = "; ".join(lnk["flags"][:2])
+                kind_tag = "IMG" if lnk.get("is_asset") else "LINK"
+                url_disp = html_lib.escape(lnk["url"][:72])
+                flags = html_lib.escape("; ".join(lnk["flags"][:2]))
                 link_rows += f"""
                 <tr>
-                  <td style="max-width:280px;word-break:break-all;">
+                  <td style="width:42px;"><span style="font-size:9px;font-weight:700;color:{muted};border:1px solid {bdr};border-radius:4px;padding:1px 4px;">{kind_tag}</span></td>
+                  <td style="max-width:260px;word-break:break-all;">
                     <span style="font-size:11px;color:{txts};">{url_disp}</span>
                   </td>
                   <td><span style="font-size:10px;font-weight:700;color:{lc};">{ll}</span></td>
-                  <td style="font-size:10px;color:{muted};">{flags}</td>
+                  <td style="font-size:10px;color:{muted};">{flags or '—'}</td>
                 </tr>"""
             links_section = f"""
             <div class="sub-section">
-              <div class="sub-title">🔗 Links Detected ({len(links)})</div>
-              <table class="det-table"><tr><th>URL</th><th>Risk</th><th>Flags</th></tr>
+              <div class="sub-title">URLs &amp; Assets Inspected ({len(links)})</div>
+              <table class="det-table"><tr><th>Type</th><th>URL</th><th>Risk</th><th>Flags</th></tr>
               {link_rows}</table>
             </div>"""
         else:
-            links_section = f'<div class="sub-section"><div class="sub-title">🔗 Links</div><p style="color:{succ};font-size:12px;">✓ No links detected</p></div>'
+            links_section = f'<div class="sub-section"><div class="sub-title">URLs</div><p style="color:{succ};font-size:12px;margin:0;">No URLs detected</p></div>'
 
-        # JavaScript findings
+        # ── JavaScript findings ────────────────────────────────────────
         if js_findings:
             js_items = ""
             for jf in js_findings[:6]:
@@ -1829,90 +1973,80 @@ class MainWindow(QMainWindow):
                 js_items += f"""<div style="background:{jc}18;border:1px solid {jc}33;
                   border-radius:6px;padding:6px 10px;margin-bottom:6px;font-size:11px;
                   color:{txts};">
-                  <b style="color:{jc};">[{jf.get('type','JS').upper()}]</b>
+                  <b style="color:{jc};">[{html_lib.escape(jf.get('type','JS').upper())}]</b>
                   &nbsp;{html_lib.escape(jf.get('preview','')[:80])}
                 </div>"""
             js_section = f"""
             <div class="sub-section">
-              <div class="sub-title">⚡ JavaScript ({len(js_findings)} found)</div>
+              <div class="sub-title">JavaScript ({len(js_findings)} found)</div>
               {js_items}
             </div>"""
         else:
             js_section = ""
 
-        # Buttons & forms
+        # ── Buttons & forms ────────────────────────────────────────────
         if btn_findings or form_findings:
             bf_items = ""
             for b in btn_findings[:5]:
                 bc = warn if b.get("has_inline_action") else muted
-                bf_items += f'<span style="background:{bc}22;color:{bc};border:1px solid {bc}44;border-radius:4px;padding:2px 8px;font-size:11px;margin:2px;">{html_lib.escape(b.get("text","<button>")[:30])}</span> '
+                bf_items += f'<span class="tech-badge" style="color:{bc};border-color:{bc}44;margin:2px;display:inline-block;">{html_lib.escape(b.get("text","<button>")[:30])}</span> '
             for f_ in form_findings[:3]:
                 fc = dang if f_.get("credential_harvest") else warn
-                bf_items += f'<span style="background:{fc}22;color:{fc};border:1px solid {fc}44;border-radius:4px;padding:2px 8px;font-size:11px;margin:2px;">FORM [{f_["method"]}] {f_["input_count"]} inputs{"🔑" if f_["has_password"] else ""}</span> '
+                bf_items += f'<span class="tech-badge" style="color:{fc};border-color:{fc}44;margin:2px;display:inline-block;">FORM [{html_lib.escape(str(f_.get("method","GET")))}] {f_.get("input_count",0)} inputs</span> '
             bf_section = f"""
             <div class="sub-section">
-              <div class="sub-title">🖱 Buttons & Forms</div>
+              <div class="sub-title">Buttons &amp; Forms</div>
               <div>{bf_items}</div>
             </div>"""
         else:
             bf_section = ""
 
-        # Keyword contexts
+        # ── Keyword contexts ───────────────────────────────────────────
         if kw_contexts:
             kw_items = ""
             for kw in kw_contexts[:6]:
-                kc = (
-                    warn
-                    if kw["category"] == "urgency"
-                    else dang if kw["category"] == "reward_scam" else warn
-                )
+                kc = warn if kw["category"] == "urgency" else dang
                 ctx = html_lib.escape(kw["context"][:100])
                 keyword = html_lib.escape(kw["keyword"])
-                # Highlight the keyword in context
                 highlighted = ctx.replace(
                     keyword,
-                    f'<mark style="background:{kc}44;padding:0 2px;">{keyword}</mark>',
+                    f'<mark style="background:{kc}33;color:{txt};padding:0 3px;border-radius:3px;">{keyword}</mark>',
                 )
                 kw_items += f"""<div style="margin-bottom:6px;">
                   <span style="background:{kc}22;color:{kc};font-size:10px;font-weight:700;
-                    border-radius:3px;padding:1px 5px;">{kw['category'].replace('_',' ').upper()}</span>
+                    border-radius:3px;padding:1px 6px;">{html_lib.escape(kw['category'].replace('_',' ').upper())}</span>
                   <span style="font-size:11px;color:{txts};margin-left:6px;">{highlighted}</span>
                 </div>"""
             kw_section = f"""
             <div class="sub-section">
-              <div class="sub-title">🔍 Suspicious Keywords in Context</div>
+              <div class="sub-title">Keyword Signals</div>
               {kw_items}
             </div>"""
         else:
             kw_section = ""
 
-        # Technical indicators
+        # ── Authentic header indicator pills ───────────────────────────
+        def _auth_badge(name: str, status: str) -> str:
+            st = (status or "none").lower()
+            col = succ if st == "pass" else (dang if st == "fail" else muted)
+            return f'<span class="tech-badge" style="color:{col};border-color:{col}44;">{name}: {st.upper()}</span>'
+
         tech_section = f"""
-        <div class="sub-section">
-          <div class="sub-title">🔧 Technical Indicators</div>
-          <div style="display:flex;gap:16px;flex-wrap:wrap;">
-            <span class="tech-badge" style="color:{succ};border-color:{succ}44;">SPF: PASS</span>
-            <span class="tech-badge" style="color:{succ};border-color:{succ}44;">DKIM: PASS</span>
-            <span class="tech-badge" style="color:{warn};border-color:{warn}44;">DMARC: NONE ⚠</span>
+        <div class="sub-section" style="margin-bottom:0;">
+          <div class="sub-title">Authentication &amp; Metadata</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            {_auth_badge("SPF", auth_headers.get("spf", "none"))}
+            {_auth_badge("DKIM", auth_headers.get("dkim", "none"))}
+            {_auth_badge("DMARC", auth_headers.get("dmarc", "none"))}
             <span class="tech-badge" style="color:{muted};border-color:{bdr};">
-              Attach: {'Yes 📎' if email.has_attachments else 'None'}
+              Attachments: {'Yes' if email.has_attachments else 'None'}
             </span>
           </div>
-        </div>"""
-
-        details_panel = f"""
-        <div id="details-panel" style="display:none;margin-top:12px;">
-          {links_section}
-          {js_section}
-          {bf_section}
-          {kw_section}
-          {tech_section}
         </div>"""
 
         # ── Attachment panel ───────────────────────────────────────────
         attach_html = ""
         if getattr(email, "has_attachments", False):
-            # Extract attachment metadata from the raw email body parts
             attach_items = self._extract_attachment_meta(email)
             if attach_items:
                 rows_html = ""
@@ -1921,67 +2055,75 @@ class MainWindow(QMainWindow):
                     size_kb = att["size"] // 1024 if att["size"] > 0 else 0
                     size_str = f"{size_kb} KB" if size_kb > 0 else "—"
                     ct = html_lib.escape(att.get("content_type", ""))
-                    icon = self._attachment_icon(att.get("content_type", ""))
-                    # Encode index + email_id so handler can retrieve the right part
                     key = f"{email_id_safe}__att__{i}"
                     rows_html += f"""
-                    <div style="display:flex;align-items:center;gap:12px;
-                                padding:10px 0;border-bottom:1px solid {bdr}44;">
-                      <span style="font-size:22px;">{icon}</span>
+                    <div class="att-chip">
+                      {self._svg_inline("attachment", acc, 14)}
                       <div style="flex:1;min-width:0;">
-                        <div style="font-weight:600;font-size:13px;
-                                    white-space:nowrap;overflow:hidden;
-                                    text-overflow:ellipsis;" title="{fname}">{fname}</div>
-                        <div style="font-size:11px;color:{muted};">{ct} &nbsp;·&nbsp; {size_str}</div>
+                        <div style="font-weight:600;font-size:12px;color:{txt};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="{fname}">{fname}</div>
+                        <div style="font-size:10px;color:{muted};">{ct} · {size_str}</div>
                       </div>
-                      <a href="action:att_preview:{key}" class="btn-secondary"
-                         style="font-size:11px;padding:5px 12px;">👁 Preview</a>
-                      <a href="action:att_download:{key}" class="btn-secondary"
-                         style="font-size:11px;padding:5px 12px;">⬇ Save</a>
+                      <a href="action:att_preview:{key}" class="btn-mini">{self._svg_inline("eye", txts, 11)}Preview</a>
+                      <a href="action:att_download:{key}" class="btn-mini">{self._svg_inline("download", txts, 11)}Save</a>
                     </div>"""
                 attach_html = f"""
-                <div class="section-card" style="border-left:4px solid {acc};">
-                  <div class="sec-title">📎 Attachments ({len(attach_items)})</div>
+                <div class="attach-strip">
                   {rows_html}
                 </div>"""
-            else:
-                attach_html = f"""
-                <div class="section-card" style="border-left:4px solid {acc};">
-                  <div class="sec-title">📎 Attachments</div>
-                  <div style="color:{muted};font-size:12px;padding:8px 0;">
-                    Attachment metadata detected. Re-sync to download files.
-                  </div>
-                  <a href="action:deep_analysis:{email_id_safe}" class="btn-secondary">
-                    🔄 Re-sync to Download
-                  </a>
-                </div>"""
 
-        # ── Action buttons (SVG icons) ──────────────────────────────────
+        # ── Outlook Action Toolbar ─────────────────────────────────────
         star_svg = (
-            self._svg_inline("star-fill", "#f59e0b")
+            self._svg_inline("star-fill", "#f59e0b", 13)
             if getattr(email, "is_starred", False)
-            else self._svg_inline("star-off", txts)
+            else self._svg_inline("star-off", txts, 13)
         )
         star_label = "Unstar" if getattr(email, "is_starred", False) else "Star"
         buttons_html = f"""
         <div class="action-row">
-          <a href="action:reply:{email_id_safe}" class="btn-primary">{self._svg_inline('reply', '#ffffff')}Reply</a>
-          <a href="action:forward:{email_id_safe}" class="btn-secondary">{self._svg_inline('forward', txts)}Forward</a>
-          <a href="action:star:{email_id_safe}" class="btn-secondary">{star_svg}{star_label}</a>
-          <a href="action:contact:{email_id_safe}" class="btn-secondary">{self._svg_inline('contacts', txts)}Contact</a>
-          <a href="action:delete:{email_id_safe}" class="btn-danger">{self._svg_inline('trash', dang)}Delete</a>
-        </div>
-        <div class="action-row" style="margin-top:6px;">
-          <a href="action:deep_analysis:{email_id_safe}" class="btn-secondary">{self._svg_inline('search', txts)}Deep Analysis</a>
-          <a href="action:mark_safe:{email_id_safe}" class="btn-secondary" style="color:{succ};border-color:{succ}44;">{self._svg_inline('shield-check', succ)}Mark Safe</a>
-          <a href="action:mark_phish:{email_id_safe}" class="btn-secondary" style="color:{dang};border-color:{dang}44;">{self._svg_inline('shield-alert', dang)}Mark Phishing</a>
-          <a href="action:show_details:{email_id_safe}" id="details-toggle-btn" class="btn-secondary">{self._svg_inline('eye', txts)}See Full Details</a>
+          <a href="action:reply:{email_id_safe}" class="btn-primary">{self._svg_inline('reply', '#ffffff', 13)}Reply</a>
+          <a href="action:forward:{email_id_safe}" class="btn-ghost">{self._svg_inline('forward', txts, 13)}Forward</a>
+          <a href="action:star:{email_id_safe}" class="btn-ghost">{star_svg}{star_label}</a>
+          <a href="action:contact:{email_id_safe}" class="btn-ghost">{self._svg_inline('contacts', txts, 13)}Save Contact</a>
+          <div style="flex:1;"></div>
+          <a href="action:delete:{email_id_safe}" class="btn-danger-ghost">{self._svg_inline('trash', dang, 13)}Delete</a>
         </div>"""
 
-        # ── Email body ─────────────────────────────────────────────────
+        # ── Minimal Compact Security Bar OR Live In-Place Deep Scan Bar ─
+        if deep_scanning:
+            dots_html = "".join(
+                f'<span id="deep-step-{i}" class="scan-dot {"running" if i == 0 else "pending"}" title="{html_lib.escape(lbl)}"></span>'
+                for i, (lbl, _) in enumerate(DeepAnalysisWorker.STAGES)
+            )
+            sec_top_html = f"""
+            <div class="sec-strip-top">
+              <span class="pulse-dot"></span>
+              <span style="font-size:12px;font-weight:700;color:{acc};">Deep Scan</span>
+              <span id="deep-scan-stage" style="font-size:12px;color:{txts};flex:1;min-width:140px;">Starting neural analysis…</span>
+              <div class="scan-dots">{dots_html}</div>
+              <span id="deep-scan-pct" class="tech-badge" style="color:{acc};border-color:{acc}44;background:{acc}14;font-size:11px;">0%</span>
+            </div>
+            <div class="scan-track"><div id="deep-scan-fill" class="scan-fill" style="width:4%;"></div></div>"""
+            strip_border_css = f"border:1px solid {acc}55;border-left:3px solid {acc};"
+        else:
+            if deep and "score" in deep:
+                deep_btn_html = f'<span class="tech-badge" style="color:{risk_color};border-color:{risk_color}33;background:{risk_color}12;font-size:10px;">Deep ML {deep["score"]*100:.0f}%</span>'
+            else:
+                deep_btn_html = f'<a href="action:deep_analysis:{email_id_safe}" class="btn-mini">{self._svg_inline("search", acc, 11)}Deep Scan</a>'
+            sec_top_html = f"""
+            <div class="sec-strip-top">
+              {risk_icon}
+              <span style="font-size:12px;font-weight:700;color:{risk_color};">{risk_text}</span>
+              <span style="font-size:11px;color:{muted};font-weight:700;">· {final_score:.0f}%</span>
+              <span style="font-size:12px;color:{txts};flex:1;min-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{summary_line}</span>
+              {deep_btn_html}
+              <a href="action:mark_safe:{email_id_safe}" class="btn-mini" style="color:{succ};border-color:{succ}44;">{self._svg_inline('shield-check', succ, 11)}Safe</a>
+              <a href="action:mark_phish:{email_id_safe}" class="btn-mini" style="color:{dang};border-color:{dang}44;">{self._svg_inline('shield-alert', dang, 11)}Phish</a>
+              <a href="action:show_details:{email_id_safe}" id="details-toggle-btn" class="btn-mini">{toggle_label}</a>
+            </div>"""
+            strip_border_css = f"border:1px solid {bdr};border-left:3px solid {risk_color};"
+
         email_body = self._get_email_body_html(email)
 
-        # ── Full HTML page ─────────────────────────────────────────────
         html = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -1991,161 +2133,198 @@ class MainWindow(QMainWindow):
   body {{
     font-family: {FONT_FAMILY_CSS};
     background: {bg}; color: {txt};
-    margin: 0; padding: 16px; font-size: 13px;
+    margin: 0; padding: 14px 20px 26px; font-size: 13px;
   }}
   a {{ text-decoration: none; color: inherit; }}
-  .section-card {{
+  .reader-shell {{
+    max-width: 980px; margin: 0 auto;
+  }}
+  .msg-header {{
     background: {surf}; border: 1px solid {bdr};
-    border-radius: 14px; padding: 18px 20px;
-    margin-bottom: 14px;
-  }}
-  .deep-card {{ border-left: 4px solid {acc}; }}
-  .sec-title {{
-    font-size: 10px; font-weight: 800;
-    text-transform: uppercase; letter-spacing: 1px;
-    color: {muted}; margin-bottom: 12px;
-  }}
-  /* Risk pill */
-  .risk-pill {{
-    display: inline-flex; align-items: center; gap: 6px;
-    background: {risk_color}; color: white;
-    padding: 4px 14px; border-radius: 20px;
-    font-size: 11px; font-weight: 800;
-    letter-spacing: 0.5px;
+    border-radius: 12px; padding: 16px 20px 13px;
     margin-bottom: 10px;
   }}
-  /* Header meta */
-  .meta-row {{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px; }}
-  .meta-item {{ color: {txts}; font-size:12px; }}
-  .meta-label {{ color: {muted}; font-size:11px; font-weight:700; }}
-  /* Action buttons */
-  .action-row {{ display:flex; gap:8px; flex-wrap:wrap; }}
+  .sender-row {{
+    display: flex; align-items: center; gap: 11px;
+    margin-bottom: 11px; padding-bottom: 11px;
+    border-bottom: 1px solid {bdr}66;
+  }}
+  .avatar-circle {{
+    width: 36px; height: 36px; border-radius: 18px;
+    background: {sender_col}; color: #ffffff;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 700; flex-shrink: 0;
+  }}
+  .risk-badge {{
+    display: inline-flex; align-items: center; gap: 5px;
+    background: {risk_color}14; color: {risk_color};
+    border: 1px solid {risk_color}38;
+    padding: 3px 9px; border-radius: 999px;
+    font-size: 10px; font-weight: 800; letter-spacing: 0.4px;
+    white-space: nowrap; flex-shrink: 0;
+  }}
+  .sec-strip {{
+    background: {surf}; {strip_border_css}
+    border-radius: 10px; padding: 9px 14px;
+    margin-bottom: 10px;
+  }}
+  .sec-strip-top {{
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }}
+  .pulse-dot {{
+    width: 8px; height: 8px; border-radius: 4px; background: {acc};
+    display: inline-block; animation: scanPulse 1.1s ease-in-out infinite;
+  }}
+  @keyframes scanPulse {{
+    0%, 100% {{ opacity: 1; transform: scale(1); }}
+    50% {{ opacity: 0.4; transform: scale(0.75); }}
+  }}
+  .scan-dots {{ display: inline-flex; align-items: center; gap: 4px; }}
+  .scan-dot {{ width: 6px; height: 6px; border-radius: 3px; background: {bdr}; transition: background 0.2s; }}
+  .scan-dot.done {{ background: {succ}; }}
+  .scan-dot.running {{ background: {acc}; }}
+  .scan-track {{
+    width: 100%; height: 3px; border-radius: 3px;
+    background: {bdr}; margin-top: 8px; overflow: hidden;
+  }}
+  .scan-fill {{
+    height: 100%; border-radius: 3px;
+    background: linear-gradient(90deg, {acc}, {C('gradient_end')});
+    transition: width 0.25s ease;
+  }}
+  .deep-card {{
+    background: {surfe}; border: 1px solid {bdr};
+    border-radius: 10px; padding: 12px 14px; margin-top: 12px;
+  }}
+  .action-row {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
   .btn-primary {{
     background: {acc}; color: #fff; border: none;
-    border-radius: 8px; padding: 7px 16px;
+    border-radius: 7px; padding: 5px 13px;
     font-size: 12px; font-weight: 700; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; gap: 5px;
   }}
-  .btn-primary:hover {{ opacity: 0.88; }}
-  .btn-secondary {{
-    background: {surfe}; color: {txts};
-    border: 1px solid {bdr}; border-radius: 8px;
-    padding: 7px 16px; font-size: 12px; font-weight: 600;
-    cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  .btn-primary:hover {{ opacity: 0.92; }}
+  .btn-ghost {{
+    background: transparent; color: {txts};
+    border: 1px solid {bdr}; border-radius: 7px;
+    padding: 5px 10px; font-size: 12px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
   }}
-  .btn-secondary:hover {{ background: {C('card_hover')}; }}
-  .btn-danger {{
+  .btn-ghost:hover {{ background: {surfe}; border-color: {acc}55; color: {txt}; }}
+  .btn-danger-ghost {{
     background: transparent; color: {dang};
-    border: 1px solid {dang}44; border-radius: 8px;
-    padding: 7px 16px; font-size: 12px; font-weight: 600;
-    cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid transparent; border-radius: 7px;
+    padding: 5px 10px; font-size: 12px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
   }}
-  .btn-danger:hover {{ background: {dang}; color: #fff; }}
-  /* Gauge + categories */
-  .score-row {{
-    display: flex; align-items: center; gap: 24px;
+  .btn-danger-ghost:hover {{ background: {dang}18; border-color: {dang}44; }}
+  .btn-mini {{
+    background: {surfe}; color: {txts};
+    border: 1px solid {bdr}; border-radius: 6px;
+    padding: 3px 8px; font-size: 11px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    white-space: nowrap;
   }}
-  .cat-row {{
-    display: flex; align-items: center; gap: 10px;
-    margin-bottom: 8px;
+  .btn-mini:hover {{ border-color: {acc}66; color: {acc}; }}
+  .attach-strip {{
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
   }}
-  .cat-label {{
-    min-width: 120px; font-size: 11px; color: {txts};
+  .att-chip {{
+    display: flex; align-items: center; gap: 9px; flex: 1; min-width: 220px;
+    background: {surf}; border: 1px solid {bdr};
+    border-radius: 9px; padding: 7px 11px;
   }}
-  .bar-track {{
-    flex: 1; background: {bdr}; border-radius: 4px; height: 6px; overflow: hidden;
-  }}
-  .bar-fill {{
-    height: 100%; border-radius: 4px;
-    transition: width 0.5s ease;
-  }}
-  .cat-pts {{
-    min-width: 60px; font-size: 11px; text-align: right; font-weight: 700;
-  }}
-  /* Reason items */
+  .score-row {{ display: flex; align-items: center; gap: 18px; margin-top: 12px; padding-top: 12px; border-top: 1px solid {bdr}; }}
+  .cat-row {{ display: flex; align-items: center; gap: 10px; margin-bottom: 5px; }}
+  .cat-label {{ min-width: 96px; font-size: 11px; color: {txts}; }}
+  .bar-track {{ flex: 1; background: {bdr}; border-radius: 4px; height: 5px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; border-radius: 4px; }}
+  .cat-pts {{ min-width: 34px; font-size: 11px; text-align: right; font-weight: 700; }}
   .reason-item {{
+    display: flex; align-items: center; gap: 8px;
     font-size: 12px; color: {txts};
     padding: 5px 0; border-bottom: 1px solid {bdr}44;
   }}
   .reason-item:last-child {{ border: none; }}
-  /* Details panel */
-  .sub-section {{ margin-bottom: 16px; }}
+  .sub-section {{ margin-top: 14px; margin-bottom: 10px; }}
   .sub-title {{
     font-size: 10px; font-weight: 800; text-transform: uppercase;
-    letter-spacing: 1px; color: {muted}; margin-bottom: 8px;
+    letter-spacing: 0.8px; color: {muted}; margin-bottom: 7px;
   }}
-  .det-table {{
-    width: 100%; border-collapse: collapse; font-size: 11px;
-  }}
+  .det-table {{ width: 100%; border-collapse: collapse; font-size: 11px; }}
   .det-table th {{
     text-align: left; color: {muted}; font-size: 10px;
-    padding: 4px 8px; border-bottom: 1px solid {bdr};
+    padding: 4px 7px; border-bottom: 1px solid {bdr};
     font-weight: 700; text-transform: uppercase;
   }}
-  .det-table td {{
-    padding: 5px 8px; border-bottom: 1px solid {bdr}22;
-    vertical-align: top;
-  }}
-  .tech-badge {{
-    border: 1px solid; border-radius: 6px;
-    padding: 3px 10px; font-size: 11px; font-weight: 700;
-  }}
-  /* Email body */
+  .det-table td {{ padding: 5px 7px; border-bottom: 1px solid {bdr}33; vertical-align: top; }}
+  .tech-badge {{ border: 1px solid; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; }}
   .body-card {{
     background: {surf}; border: 1px solid {bdr};
-    border-radius: 14px; padding: 20px 24px;
+    border-radius: 12px; padding: 22px 26px;
+    font-size: 13.5px; line-height: 1.65;
+    overflow-x: auto; word-wrap: break-word;
   }}
-  .body-card img {{ max-width: 100%; height: auto; }}
-  mark {{ background: transparent; }}
+  .body-card img, .body-card svg, .body-card video {{ max-width: 100% !important; height: auto !important; }}
+  .body-card table {{ max-width: 100% !important; }}
+  .body-card a {{ color: {acc}; text-decoration: underline; }}
 </style>
 </head>
 <body>
+<div class="reader-shell">
 
-<!-- ═══ HEADER CARD ═══ -->
-<div class="section-card" style="border-left:4px solid {risk_color};">
-  <div class="risk-pill">{'🛡' if risk_text=='SAFE' else '⚠' if risk_text=='SUSPICIOUS' else '☠'} {risk_text} &nbsp;{final_score:.0f}%</div>
-  <h2 style="margin:6px 0 8px;font-size:17px;">{html_lib.escape(email.subject or '(No Subject)')}</h2>
-  <div class="meta-row">
-    <span class="meta-label">From:</span>
-    <span class="meta-item">{html_lib.escape(email.from_name or '')} &lt;{html_lib.escape(email.from_email or '')}&gt;</span>
-  </div>
-  <div class="meta-row">
-    <span class="meta-label">To:</span>
-    <span class="meta-item">{html_lib.escape(str(email.to_emails or ''))[:80]}</span>
-    <span class="meta-label" style="margin-left:12px;">Date:</span>
-    <span class="meta-item">{html_lib.escape(ago(email.date_sent))}</span>
-    {"<span style='margin-left:12px;font-size:11px;color:" + acc + ";'>📎 Has Attachments</span>" if getattr(email,'has_attachments',False) else ""}
-  </div>
-  <div style="margin-top:14px;">
+  <!-- ═══ OUTLOOK MINIMAL MESSAGE HEADER ═══ -->
+  <div class="msg-header">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;line-height:1.35;color:{txt};">{html_lib.escape(email.subject or '(No Subject)')}</h2>
+      <span class="risk-badge">{risk_icon}{risk_text} · {final_score:.0f}%</span>
+    </div>
+    <div class="sender-row">
+      <div class="avatar-circle">{sender_initial}</div>
+      <div style="flex:1;min-width:0;">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:13px;font-weight:700;color:{txt};">{html_lib.escape(email.from_name or email.from_email or 'Unknown')}
+            <span style="font-weight:400;color:{muted};font-size:12px;">&lt;{html_lib.escape(email.from_email or '')}&gt;</span>
+          </span>
+          <span style="font-size:11px;color:{muted};white-space:nowrap;">{html_lib.escape(ago(email.date_sent))}</span>
+        </div>
+        <div style="font-size:11px;color:{txts};margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+          <span style="color:{muted};font-weight:600;">To:</span> {html_lib.escape(str(email.to_emails or ''))[:110]}
+        </div>
+      </div>
+    </div>
     {buttons_html}
   </div>
-</div>
 
-<!-- ═══ SECURITY SCORE CARD ═══ -->
-<div class="section-card">
-  <div class="sec-title">Security Analysis</div>
-  <div class="score-row">
-    {gauge_svg}
-    <div style="flex:1">
-      {cats_html}
+  <!-- ═══ COMPACT COLLAPSIBLE SECURITY STATUS STRIP ═══ -->
+  <div class="sec-strip">
+    {sec_top_html}
+    <div id="security-details" style="display:{details_display};">
+      <div class="score-row">
+        {gauge_svg}
+        <div style="flex:1">{cats_html}</div>
+      </div>
+      <div class="sub-section">
+        <div class="sub-title">Risk Factors</div>
+        {reasons_html}
+      </div>
+      {deep_section}
+      {links_section}
+      {js_section}
+      {bf_section}
+      {kw_section}
+      {tech_section}
     </div>
   </div>
-  <div style="margin-top:14px;">
-    <div class="sec-title" style="margin-bottom:8px;">Risk Factors</div>
-    {reasons_html}
+
+  {attach_html}
+
+  <!-- ═══ FLUID EMAIL MESSAGE BODY ═══ -->
+  <div class="body-card">
+    {email_body}
   </div>
-  {details_panel}
+
 </div>
-
-{deep_section}
-{attach_html}
-
-<!-- ═══ EMAIL BODY ═══ -->
-<div class="body-card">
-  <div class="sec-title" style="margin-bottom:14px;">Message</div>
-  {email_body}
-</div>
-
 </body>
 </html>"""
 
@@ -2184,82 +2363,133 @@ class MainWindow(QMainWindow):
             return f'<p style="color:{C("text_muted")};">(No message body)</p>'
 
     # ── Theme update ───────────────────────────────────────────────────
+    def _on_bus_theme_changed(self):
+        if self._applying_theme:
+            return
+        self._apply_live_theme(reapply_qss=False)
+
     def _on_theme_changed(self):
-        app = QApplication.instance()
-        apply_theme(app)
-        self._load_bg()
-        self._refresh_all_styles()
-        self.update()
-        # Redisplay current email with new theme
-        if self._current_email and self._current_email.id in self.analysis_cache:
-            self._display_analysis(self.analysis_cache[self._current_email.id])
+        self._apply_live_theme(reapply_qss=True)
+
+    def _apply_live_theme(self, reapply_qss: bool = True):
+        if self._applying_theme:
+            return
+        self._applying_theme = True
+        try:
+            if reapply_qss:
+                app = QApplication.instance()
+                if app:
+                    apply_theme(app)
+            self._load_bg()
+            self._refresh_all_styles()
+            self.update()
+            if getattr(self, "web_page", None):
+                self.web_page.setBackgroundColor(
+                    Qt.transparent if has_bg_image() else QColor(C("bg"))
+                )
+            if self._current_email:
+                if self._deep_in_progress:
+                    self._show_deep_loading_ui(self._current_email)
+                elif self._current_email.id in self.analysis_cache:
+                    self._display_analysis(self.analysis_cache[self._current_email.id])
+                else:
+                    self._start_analysis(self._current_email)
+        finally:
+            self._applying_theme = False
 
     def _refresh_all_styles(self):
         """Update all inline-styled widgets after a theme change."""
         if self._sidebar_frame:
             self._sidebar_frame.setStyleSheet(
-                f"QFrame{{background:{C('sidebar')};border-right:1px solid {C('border')};}}"
+                f"QFrame#GlassSidebar{{background:{panel_bg('sidebar', 0.88)};border:none;border-right:1px solid {C('border')};}}"
             )
         if self._toolbar_frame:
             self._toolbar_frame.setStyleSheet(
-                f"QFrame{{background:{C('surface')};border-bottom:1px solid {C('border')};}}"
+                f"QFrame#ToolbarFrame{{background:{panel_bg('surface', 0.88)};border:none;border-bottom:1px solid {C('border')};}}"
             )
         if self._list_panel_frame:
             self._list_panel_frame.setStyleSheet(
-                f"QFrame{{background:{C('surface')};border-right:1px solid {C('border')};}}"
+                f"QFrame#ListPanel{{background:{panel_bg('surface', 0.86)};border:none;border-right:1px solid {C('border')};}}"
             )
         if self._folder_title_bar_frame:
             self._folder_title_bar_frame.setStyleSheet(
-                f"background:{C('surface')};border-bottom:1px solid {C('border')};"
+                f"QFrame#FolderTitleBar{{background:transparent;border:none;border-bottom:1px solid {C('border')};}}"
             )
         if self._statusbar_frame:
             self._statusbar_frame.setStyleSheet(
-                f"QFrame{{background:{C('surface')};border-top:1px solid {C('border')};}}"
+                f"QFrame#StatusBarFrame{{background:{panel_bg('surface', 0.88)};border:none;border-top:1px solid {C('border')};}}"
             )
         if self._detail_panel_frame:
-            self._detail_panel_frame.setStyleSheet(f"background:{C('bg')};")
+            self._detail_panel_frame.setStyleSheet(
+                f"QFrame#DetailPanel{{background:{panel_bg('bg', 0.78)};border:none;}}"
+            )
+        if getattr(self, "_main_splitter", None):
+            self._main_splitter.setStyleSheet(
+                f"QSplitter#MainSplitter::handle{{background:{C('border')};}}"
+            )
         if self._acct_indicator_lbl:
             self._acct_indicator_lbl.setStyleSheet(
-                f"background:{C('surface_elevated')};color:{C('text_secondary')};"
-                f"border:1px solid {C('border')};border-radius:8px;"
-                f"padding:6px 14px;font-size:12px;font-weight:600;"
+                f"background:{rgba(C('accent'), 0.10)};color:{C('accent')};"
+                f"border:1px solid {rgba(C('accent'), 0.22)};border-radius:8px;"
+                f"padding:0 12px;font-size:12px;font-weight:700;"
             )
-        # Refresh logo icon and title label
-        if hasattr(self, "_logo_title_lbl"):
+        self._style_search_box()
+        self._style_filter_btns()
+
+        # Refresh logo icon, title, and tagline
+        if hasattr(self, "_logo_title_lbl") and self._logo_title_lbl:
             try:
                 self._logo_title_lbl.setStyleSheet(
-                    f"font-size:16px;font-weight:800;color:{C('text_primary')};"
+                    f"font-size:15px;font-weight:800;color:{C('text_primary')};"
+                    f"letter-spacing:-0.3px;background:transparent;border:none;"
                 )
             except RuntimeError:
                 pass
-        if hasattr(self, "_logo_icon_lbl"):
+        if getattr(self, "_logo_tag_lbl", None):
             try:
-                lbl = self._logo_icon_lbl
-                logo_icon = _make_themed_icon("logo", 32, C("accent"))
-                if not logo_icon.isNull():
-                    lbl.setPixmap(logo_icon.pixmap(32, 32))
-                else:
-                    # fallback "M" badge — update accent color
-                    lbl.setStyleSheet(
-                        f"background:{C('accent')};color:#fff;border-radius:8px;"
-                        f"font-size:15px;font-weight:800;"
-                    )
+                self._logo_tag_lbl.setStyleSheet(
+                    f"font-size:10px;font-weight:600;color:{C('accent')};"
+                    f"letter-spacing:0.4px;background:transparent;border:none;"
+                )
+            except RuntimeError:
+                pass
+        if getattr(self, "_paint_shield_fn", None) and getattr(self, "_logo_icon_lbl", None):
+            try:
+                self._paint_shield_fn(self._logo_icon_lbl)
+            except RuntimeError:
+                pass
+        for slbl in getattr(self, "_section_labels", []):
+            try:
+                slbl.setStyleSheet(
+                    f"color: {C('text_muted')}; font-size: 10px; font-weight: 700; "
+                    f"letter-spacing: 1px; padding: 6px 10px 2px 10px; background: transparent; border: none;"
+                )
             except RuntimeError:
                 pass
         if hasattr(self, "folder_title_lbl"):
             self.folder_title_lbl.setStyleSheet(
-                f"font-size:15px;font-weight:700;color:{C('text_primary')};"
+                f"font-size:15px;font-weight:700;color:{C('text_primary')};background:transparent;border:none;"
             )
         if hasattr(self, "email_count_lbl"):
             self.email_count_lbl.setStyleSheet(
-                f"font-size:11px;color:{C('text_muted')};"
+                f"font-size:11px;color:{C('text_muted')};border:none;"
                 f"background:{C('surface_elevated')};border-radius:8px;padding:2px 8px;"
             )
         if hasattr(self, "status_lbl"):
-            self.status_lbl.setStyleSheet(f"color:{C('text_muted')};font-size:11px;")
+            self.status_lbl.setStyleSheet(
+                f"color:{C('text_muted')};font-size:11px;background:transparent;border:none;"
+            )
+        if getattr(self, "_status_sep_lbl", None):
+            self._status_sep_lbl.setStyleSheet(
+                f"color:{C('border')};font-size:12px;background:transparent;border:none;"
+            )
+        if getattr(self, "_status_user_lbl", None):
+            self._status_user_lbl.setStyleSheet(
+                f"color:{C('text_secondary')};font-size:11px;font-weight:600;background:transparent;border:none;"
+            )
         if hasattr(self, "sync_lbl"):
             self.sync_lbl.setStyleSheet(
-                f"color:{C('accent')};font-size:11px;font-weight:600;"
+                f"color:{C('accent')};font-size:11px;font-weight:600;background:transparent;border:none;"
             )
         # Refresh account button styles
         if hasattr(self, "_all_acct_btn"):
@@ -2270,59 +2500,50 @@ class MainWindow(QMainWindow):
             for aid, btn in self._acct_buttons.items():
                 selected = self.current_account_id == aid
                 self._style_acct_btn(btn, selected)
-        # Refresh compose button
-        if hasattr(self, "_compose_btn"):
-            self._compose_btn.setStyleSheet(
-                f"QPushButton{{background:{C('accent')};color:#fff;"
-                f"border-radius:10px;font-weight:700;font-size:13px;"
-                f"text-align:left;padding-left:14px;}}"
-                f"QPushButton:hover{{background:{C('accent_hover')};}}"
-            )
-        # Refresh account items
-        if hasattr(self, "account_list_widget"):
-            self._update_account_list_style()
-            for i in range(self.account_list_widget.count()):
-                item = self.account_list_widget.item(i)
-                if item:
-                    item.setForeground(QColor(C("accent")))
-        # Refresh toolbar button icons and styles (adapts to dark/light theme)
+        self._style_compose_btn()
+        # Refresh toolbar button icons and styles
         for btn, icon_name in getattr(self, "_toolbar_btn_icons", []):
             try:
-                ico = _make_themed_icon(icon_name, 16, C("text"))
+                ico = _make_themed_icon(icon_name, 15, C("text"))
                 if not ico.isNull():
                     btn.setIcon(ico)
-                    btn.setIconSize(QSize(16, 16))
+                    btn.setIconSize(QSize(15, 15))
                 self._apply_toolbar_btn_style(btn)
             except RuntimeError:
                 pass
-        # Refresh folder button icons
+        # Refresh folder buttons (icon + text color)
         for fid, btn in self._folder_btns.items():
-            ico = _make_themed_icon(fid if fid != "INBOX" else "inbox", 16)
-            if not ico.isNull():
-                btn.setIcon(ico)
-            btn.setStyleSheet(
-                f"QToolButton{{text-align:left;padding-left:10px;border-radius:8px;"
-                f"font-size:13px;color:{C('text_secondary')};background:transparent;}}"
-                f"QToolButton:hover{{background:{C('card_hover')};}}"
-                f"QToolButton:checked{{background:{C('accent')}1A;color:{C('accent')};font-weight:700;}}"
-            )
-        # Refresh email list (re-renders all items)
-        self.refresh_email_list()
-        self.toast.info("Theme applied", "Interface updated in real time.")
+            self._style_nav_btn(btn, btn.isChecked())
+        # Refresh utility sidebar buttons (Contacts, Settings)
+        for btn, _ in getattr(self, "_utility_btns", []):
+            try:
+                self._style_nav_btn(btn, False)
+            except RuntimeError:
+                pass
+        # Refresh empty states
+        for emp in (self._list_empty_state, self._detail_empty_state):
+            if emp:
+                emp.refresh_theme()
+        # Refresh existing EmailListItem widgets in-place (preserves scroll & selection)
+        for i in range(self.email_list.count()):
+            item = self.email_list.item(i)
+            w = self.email_list.itemWidget(item)
+            if w and hasattr(w, "refresh_theme"):
+                w.refresh_theme()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "_refresh_overlay"):
             self._refresh_overlay.setGeometry(self.rect())
+        if hasattr(self, "toast"):
+            self.toast._restack()
 
     def _show_refresh_overlay(self):
-        """Show full-window white loading overlay with refresh.png and progress bar."""
-        # Determine bg color based on theme
-        is_dark = ThemeManager.theme() == "dark"
-        bg = "rgba(8,15,30,0.92)" if is_dark else "rgba(248,250,252,0.95)"
-        txt_col = "#f0f5fd" if is_dark else "#1e293b"
-        sub_col = "#4a6180" if is_dark else "#64748b"
-        bar_bg = "#1e2d45" if is_dark else "#e2e8f0"
+        """Show full-window themed loading overlay with progress bar."""
+        bg = rgba(C("bg"), 0.92)
+        txt_col = C("text_primary")
+        sub_col = C("text_muted")
+        bar_bg = C("border")
         bar_chunk = C("accent")
 
         self._refresh_overlay.setStyleSheet(f"background:{bg};border:none;")
@@ -2383,7 +2604,7 @@ class MainWindow(QMainWindow):
         self._reanalyse_all_visible()
         self._hide_refresh_overlay()
 
-    def _reanalyse_all_visible(self):
+    def _reanalyse_all_visible(self, silent: bool = False):
         """Re-run normal_analysis on every email in the list and update badges."""
         from security_engine import normal_analysis as _na
 
@@ -2411,24 +2632,25 @@ class MainWindow(QMainWindow):
                     updated += 1
             except Exception as exc:
                 log.debug(f"reanalyse {em.id}: {exc}")
-        if updated:
-            self.toast.info(
-                "Risk badges updated",
-                f"{updated} email{'s' if updated != 1 else ''} re-graded.",
-            )
-        else:
-            self.toast.success("All up to date", "No risk grade changes detected.")
+        if not silent:
+            if updated:
+                self.toast.info(
+                    "Risk badges updated",
+                    f"{updated} email{'s' if updated != 1 else ''} re-graded.",
+                )
+            else:
+                self.toast.success("All up to date", "No risk grade changes detected.")
 
     # ── Feedback / actions ─────────────────────────────────────────────
     def _mark_as_safe(self, email: "EmailMsg"):
         try:
             from security_engine import update_model_from_feedback
 
-            update_model_from_feedback(email.id, 0)
+            update_model_from_feedback(email.id, 0, email=email)
             if email.id in self.analysis_cache:
                 del self.analysis_cache[email.id]
             self._start_analysis(email)
-            self.toast.success("Marked safe", "Analysis re-run with feedback.")
+            self.toast.success("Marked safe", "Adaptive shield updated with your feedback.")
         except Exception as e:
             self.toast.error("Failed", str(e))
 
@@ -2436,11 +2658,11 @@ class MainWindow(QMainWindow):
         try:
             from security_engine import update_model_from_feedback
 
-            update_model_from_feedback(email.id, 1)
+            update_model_from_feedback(email.id, 1, email=email)
             if email.id in self.analysis_cache:
                 del self.analysis_cache[email.id]
             self._start_analysis(email)
-            self.toast.success("Marked as phishing", "Thanks for the feedback.")
+            self.toast.success("Marked as phishing", "Adaptive shield learned this threat.")
         except Exception as e:
             self.toast.error("Failed", str(e))
 
@@ -2594,7 +2816,18 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self, self.user["id"], self.accounts)
         dlg.theme_changed.connect(self._on_theme_changed)
         dlg.account_changed.connect(self._on_accounts_changed)
+        dlg.sync_changed.connect(self._on_sync_settings_changed)
         dlg.exec_()
+
+    def _on_sync_settings_changed(self):
+        iv = int(SETTINGS.value("sync_interval", 60)) * 1000
+        if hasattr(self, "_sync_timer") and self._sync_timer:
+            self._sync_timer.stop()
+        if iv > 0:
+            if not hasattr(self, "_sync_timer") or self._sync_timer is None:
+                self._sync_timer = QTimer(self)
+                self._sync_timer.timeout.connect(self.start_sync)
+            self._sync_timer.start(iv)
 
     def _on_accounts_changed(self):
         self.load_accounts()
@@ -2653,6 +2886,7 @@ class SecurityDashboardDialog(QDialog):
         self.resize(820, 620)
         self.setMinimumSize(640, 480)
         self._build()
+        theme_bus.changed.connect(self.refresh_theme)
         # Centre over parent
         if parent:
             pg = parent.geometry()
@@ -2680,23 +2914,37 @@ class SecurityDashboardDialog(QDialog):
         warn = C("warning")
         dang = C("danger")
 
-        self.setStyleSheet(f"QDialog{{background:{bg};}}")
+        self.setObjectName("SecurityDashboardDialog")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(f"QDialog#SecurityDashboardDialog{{background:{bg};}}")
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        root = self.layout()
+        if root is None:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(0)
 
         # ── Header bar ─────────────────────────────────────────────────
         hdr = QFrame()
+        hdr.setObjectName("SecDashHeader")
         hdr.setFixedHeight(62)
         hdr.setAttribute(Qt.WA_StyledBackground, True)
-        hdr.setStyleSheet(f"QFrame{{background:{surf};border-bottom:1px solid {bdr};}}")
+        hdr.setStyleSheet(
+            f"QFrame#SecDashHeader{{background:{surf};border:none;border-bottom:1px solid {bdr};}}"
+        )
         hl = QHBoxLayout(hdr)
         hl.setContentsMargins(24, 0, 16, 0)
         hl.setSpacing(14)
 
-        shield_lbl = QLabel("🛡")
-        shield_lbl.setStyleSheet("font-size:22px;background:transparent;")
+        shield_lbl = QLabel()
+        shield_lbl.setFixedSize(26, 26)
+        shield_lbl.setAlignment(Qt.AlignCenter)
+        shield_ico = _make_themed_icon("security", 22, acc)
+        if not shield_ico.isNull():
+            shield_lbl.setPixmap(shield_ico.pixmap(22, 22))
+        else:
+            shield_lbl.setText("🛡")
+        shield_lbl.setStyleSheet("background:transparent;border:none;")
         hl.addWidget(shield_lbl)
 
         title_lbl = QLabel("Security Dashboard")
@@ -2726,16 +2974,18 @@ class SecurityDashboardDialog(QDialog):
         from PyQt5.QtWidgets import QScrollArea
 
         scroll = QScrollArea()
+        scroll.setObjectName("SecDashScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet(
-            f"QScrollArea{{background:{bg};border:none;}}"
-            f"QScrollArea>QWidget>QWidget{{background:{bg};}}"
+            f"QScrollArea#SecDashScroll{{background:{bg};border:none;}}"
+            f"QScrollArea#SecDashScroll>QWidget>QWidget{{background:{bg};}}"
         )
 
         body = QWidget()
-        body.setStyleSheet(f"background:{bg};")
+        body.setObjectName("SecDashBody")
+        body.setStyleSheet(f"QWidget#SecDashBody{{background:{bg};}}")
         bl = QVBoxLayout(body)
         bl.setContentsMargins(24, 20, 24, 20)
         bl.setSpacing(16)
@@ -2751,9 +3001,10 @@ class SecurityDashboardDialog(QDialog):
         # ── Global summary row ─────────────────────────────────────────
         def _stat_card(count, pct, label, color):
             w = QFrame()
+            w.setObjectName("StatCard")
             w.setAttribute(Qt.WA_StyledBackground, True)
             w.setStyleSheet(
-                f"QFrame{{background:{color}14;border:1px solid {color}33;"
+                f"QFrame#StatCard{{background:{rgba(color, 0.08)};border:1px solid {rgba(color, 0.22)};"
                 f"border-radius:14px;}}"
             )
             wl = QVBoxLayout(w)
@@ -2763,7 +3014,7 @@ class SecurityDashboardDialog(QDialog):
             cnt = QLabel(str(count))
             cnt.setStyleSheet(
                 f"font-size:28px;font-weight:800;color:{color};"
-                f"background:transparent;"
+                f"background:transparent;border:none;"
             )
             cnt.setAlignment(Qt.AlignCenter)
             wl.addWidget(cnt)
@@ -2771,7 +3022,7 @@ class SecurityDashboardDialog(QDialog):
             pct_lbl = QLabel(f"{pct:.1f}%")
             pct_lbl.setStyleSheet(
                 f"font-size:13px;font-weight:700;color:{color};"
-                f"background:transparent;"
+                f"background:transparent;border:none;"
             )
             pct_lbl.setAlignment(Qt.AlignCenter)
             wl.addWidget(pct_lbl)
@@ -2779,7 +3030,7 @@ class SecurityDashboardDialog(QDialog):
             lbl = QLabel(label)
             lbl.setStyleSheet(
                 f"font-size:11px;color:{muted};font-weight:600;"
-                f"background:transparent;letter-spacing:0.5px;"
+                f"background:transparent;border:none;letter-spacing:0.5px;"
             )
             lbl.setAlignment(Qt.AlignCenter)
             wl.addWidget(lbl)
@@ -2796,9 +3047,10 @@ class SecurityDashboardDialog(QDialog):
 
         # ── Overall risk bar ───────────────────────────────────────────
         bar_frame = QFrame()
+        bar_frame.setObjectName("ThreatBarCard")
         bar_frame.setAttribute(Qt.WA_StyledBackground, True)
         bar_frame.setStyleSheet(
-            f"QFrame{{background:{surf};border:1px solid {bdr};border-radius:12px;}}"
+            f"QFrame#ThreatBarCard{{background:{surf};border:1px solid {bdr};border-radius:12px;}}"
         )
         bfl = QVBoxLayout(bar_frame)
         bfl.setContentsMargins(16, 12, 16, 12)
@@ -2807,29 +3059,37 @@ class SecurityDashboardDialog(QDialog):
         bar_title = QLabel("Overall Threat Distribution")
         bar_title.setStyleSheet(
             f"font-size:11px;font-weight:700;color:{muted};"
-            f"letter-spacing:0.8px;background:transparent;"
+            f"letter-spacing:0.8px;background:transparent;border:none;"
         )
         bfl.addWidget(bar_title)
 
-        seg_bar = QWidget()
-        seg_bar.setFixedHeight(18)
+        seg_bar = QFrame()
+        seg_bar.setObjectName("SegBar")
+        seg_bar.setFixedHeight(14)
         seg_bar.setAttribute(Qt.WA_StyledBackground, True)
-        seg_bar.setStyleSheet("border-radius:9px;overflow:hidden;")
+        seg_bar.setStyleSheet(
+            f"QFrame#SegBar{{background:{surfe};border:none;border-radius:7px;}}"
+        )
         seg_layout = QHBoxLayout(seg_bar)
         seg_layout.setContentsMargins(0, 0, 0, 0)
-        seg_layout.setSpacing(0)
+        seg_layout.setSpacing(2)
 
-        for count, color in [
-            (n_safe, succ),
-            (n_susp, warn),
-            (n_dang, dang),
-            (n_unk, muted),
-        ]:
-            if count > 0:
-                seg = QFrame()
-                seg.setAttribute(Qt.WA_StyledBackground, True)
-                seg.setStyleSheet(f"background:{color};border:none;border-radius:0;")
-                seg_layout.addWidget(seg, count)
+        active_segs = [
+            (count, color)
+            for count, color in ((n_safe, succ), (n_susp, warn), (n_dang, dang), (n_unk, muted))
+            if count > 0
+        ]
+        for idx_s, (count, color) in enumerate(active_segs):
+            seg = QFrame()
+            seg.setAttribute(Qt.WA_StyledBackground, True)
+            tl_r = "7px" if idx_s == 0 else "0px"
+            tr_r = "7px" if idx_s == len(active_segs) - 1 else "0px"
+            seg.setStyleSheet(
+                f"background:{color};border:none;"
+                f"border-top-left-radius:{tl_r};border-bottom-left-radius:{tl_r};"
+                f"border-top-right-radius:{tr_r};border-bottom-right-radius:{tr_r};"
+            )
+            seg_layout.addWidget(seg, count)
         bfl.addWidget(seg_bar)
 
         legend = QHBoxLayout()
@@ -2840,9 +3100,9 @@ class SecurityDashboardDialog(QDialog):
             ("Unknown", n_unk, muted),
         ]:
             dot = QLabel("●")
-            dot.setStyleSheet(f"color:{color};font-size:10px;background:transparent;")
+            dot.setStyleSheet(f"color:{color};font-size:10px;background:transparent;border:none;")
             lg = QLabel(f"{label}: {count}")
-            lg.setStyleSheet(f"color:{txts};font-size:11px;background:transparent;")
+            lg.setStyleSheet(f"color:{txts};font-size:11px;background:transparent;border:none;")
             legend.addWidget(dot)
             legend.addWidget(lg)
             legend.addSpacing(12)
@@ -2854,12 +3114,12 @@ class SecurityDashboardDialog(QDialog):
         if self._accounts:
             acct_title = QLabel("Per-Account Breakdown")
             acct_title.setStyleSheet(
-                f"font-size:13px;font-weight:700;color:{txts};background:transparent;"
+                f"font-size:13px;font-weight:700;color:{txts};background:transparent;border:none;"
             )
             bl.addWidget(acct_title)
 
             acct_rows_widget = QWidget()
-            acct_rows_widget.setStyleSheet("background:transparent;")
+            acct_rows_widget.setStyleSheet("background:transparent;border:none;")
             sl = QVBoxLayout(acct_rows_widget)
             sl.setContentsMargins(0, 0, 0, 0)
             sl.setSpacing(8)
@@ -2877,9 +3137,10 @@ class SecurityDashboardDialog(QDialog):
                 denom_a = na or 1
 
                 row = QFrame()
+                row.setObjectName("AcctBreakRow")
                 row.setAttribute(Qt.WA_StyledBackground, True)
                 row.setStyleSheet(
-                    f"QFrame{{background:{surf};border:1px solid {bdr};"
+                    f"QFrame#AcctBreakRow{{background:{surf};border:1px solid {bdr};"
                     f"border-radius:10px;}}"
                 )
                 rl = QHBoxLayout(row)
@@ -2895,12 +3156,12 @@ class SecurityDashboardDialog(QDialog):
                 info.setSpacing(2)
                 email_lbl = QLabel(acc_obj.email or "Unknown")
                 email_lbl.setStyleSheet(
-                    f"font-size:12px;font-weight:700;color:{txt};background:transparent;"
+                    f"font-size:12px;font-weight:700;color:{txt};background:transparent;border:none;"
                 )
                 info.addWidget(email_lbl)
                 count_lbl = QLabel(f"{na} emails")
                 count_lbl.setStyleSheet(
-                    f"font-size:11px;color:{muted};background:transparent;"
+                    f"font-size:11px;color:{muted};background:transparent;border:none;"
                 )
                 info.addWidget(count_lbl)
                 rl.addLayout(info, 1)
@@ -2915,8 +3176,8 @@ class SecurityDashboardDialog(QDialog):
                     pill.setAlignment(Qt.AlignCenter)
                     pill.setFixedWidth(72)
                     pill.setStyleSheet(
-                        f"background:{color}18;color:{color};"
-                        f"border:1px solid {color}44;border-radius:8px;"
+                        f"background:{rgba(color, 0.10)};color:{color};"
+                        f"border:1px solid {rgba(color, 0.28)};border-radius:8px;"
                         f"font-size:11px;font-weight:700;padding:3px 0;"
                     )
                     pill.setToolTip(label)
@@ -2929,3 +3190,14 @@ class SecurityDashboardDialog(QDialog):
         bl.addStretch()
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
+
+    def refresh_theme(self):
+        """Rebuild SecurityDashboardDialog contents so theme/accent updates live."""
+        lay = self.layout()
+        if lay is not None:
+            while lay.count():
+                item = lay.takeAt(0)
+                w = item.widget()
+                if w:
+                    w.deleteLater()
+        self._build()

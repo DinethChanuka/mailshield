@@ -77,7 +77,7 @@ def make_avatar(name: str, size: int = 40) -> QLabel:
     lbl.setAlignment(Qt.AlignCenter)
     r = size // 2
     lbl.setStyleSheet(
-        f"background: {avatar_color(name)}; color: #fff; "
+        f"background: {avatar_color(name)}; color: #fff; border: none; "
         f"border-radius: {r}px; font-size: {size // 2 - 2}px; font-weight: 700;"
     )
     return lbl
@@ -88,7 +88,7 @@ def section_label(text: str) -> QLabel:
     lbl = QLabel(text.upper())
     lbl.setStyleSheet(
         f"color: {C('text_muted')}; font-size: 10px; font-weight: 700; "
-        f"letter-spacing: 1px; padding: 4px 10px 2px 10px; background: transparent;"
+        f"letter-spacing: 1px; padding: 6px 10px 2px 10px; background: transparent; border: none;"
     )
     return lbl
 

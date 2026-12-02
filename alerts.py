@@ -1,8 +1,10 @@
 """
-MailShield – Alert System v5.0
-Level 1 – Toast      : top-right stack, 3 s auto-dismiss, smooth restack on close
-Level 2 – Banner     : one-per-dedup_key strip, 3 s auto-dismiss
+MailShield – Alert System v5.2
+Level 1 – Toast      : top-right stack, auto-dismiss, smooth restack below banners
+Level 2 – Banner     : one-per-dedup_key strip, auto-dismiss
 Level 3 – ErrorDialog: modal for auth failures with Fix / Retry
+
+All levels react to live theme_bus.changed updates.
 """
 
 from __future__ import annotations
@@ -27,9 +29,8 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QGraphicsOpacityEffect,
 )
-from PyQt5.QtGui import QColor
 
-from theme import C
+from theme import C, rgba, theme_bus
 from utils import make_shadow
 
 log = logging.getLogger("mailshield")
@@ -40,6 +41,19 @@ _GAP = 8
 
 
 def _fade(widget, start, end, duration=200, on_done=None):
+    """Animate opacity safely across top-level windows and child widgets."""
+    if widget.isWindow():
+        widget.setWindowOpacity(start)
+        anim = QPropertyAnimation(widget, b"windowOpacity", widget)
+        anim.setDuration(duration)
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        if on_done:
+            anim.finished.connect(on_done)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        return anim
+
     eff = widget.graphicsEffect()
     if not isinstance(eff, QGraphicsOpacityEffect):
         eff = QGraphicsOpacityEffect(widget)
@@ -49,13 +63,22 @@ def _fade(widget, start, end, duration=200, on_done=None):
     anim.setStartValue(start)
     anim.setEndValue(end)
     anim.setEasingCurve(QEasingCurve.OutCubic)
-    if on_done:
-        anim.finished.connect(on_done)
+
+    def _finish():
+        if end >= 0.99:
+            try:
+                widget.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+        if on_done:
+            on_done()
+
+    anim.finished.connect(_finish)
     anim.start(QPropertyAnimation.DeleteWhenStopped)
     return anim
 
 
-def fade_in_widget(widget, duration=200):
+def fade_in_widget(widget, duration=180):
     _fade(widget, 0.0, 1.0, duration)
 
 
@@ -67,7 +90,7 @@ class Toast(QWidget):
         "success": ("#22c55e", "✓"),
         "error": ("#ef4444", "✕"),
         "warning": ("#f59e0b", "⚠"),
-        "info": ("#3b82f6", "i"),
+        "info": (None, "i"),
     }
 
     def __init__(self, parent, title, message="", kind="info", ms=3000):
@@ -75,81 +98,109 @@ class Toast(QWidget):
         self.setWindowFlags(Qt.SubWindow)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._ms = ms
+        self._kind = kind
+        self._card = None
+        self._ic = None
+        self._tl = None
+        self._ml = None
+        self._xb = None
         self._build(title, message, kind)
+        theme_bus.changed.connect(self.refresh_theme)
+
+    def _accent_color(self) -> str:
+        acc, _ = self._K.get(self._kind, self._K["info"])
+        return acc if acc is not None else C("accent")
 
     def _build(self, title, message, kind):
         acc, sym = self._K.get(kind, self._K["info"])
+        if acc is None:
+            acc = C("accent")
 
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 6, 0)
+        outer.setContentsMargins(0, 0, 6, 6)
 
         card = QFrame()
+        card.setObjectName("ToastCard")
         card.setFixedWidth(_W)
         card.setAttribute(Qt.WA_StyledBackground, True)
-        card.setStyleSheet(
-            f"QFrame{{"
-            f"  background:{C('surface_elevated')};"
-            f"  border-radius:14px;"
-            f"  border:1px solid {C('border')};"
-            f"  border-left:4px solid {acc};"
-            f"}}"
-        )
-        card.setGraphicsEffect(make_shadow(28, 8, 80))
+        card.setGraphicsEffect(make_shadow(24, 6, 75))
+        self._card = card
         outer.addWidget(card)
 
         cl = QVBoxLayout(card)
         cl.setContentsMargins(14, 12, 12, 12)
-        cl.setSpacing(5)
+        cl.setSpacing(4)
 
-        # Header row
         row = QHBoxLayout()
         row.setSpacing(10)
 
         ic = QLabel(sym)
-        ic.setFixedSize(26, 26)
+        ic.setFixedSize(24, 24)
         ic.setAlignment(Qt.AlignCenter)
-        ic.setStyleSheet(
-            f"background:{acc};color:#fff;border-radius:13px;"
-            f"font-size:11px;font-weight:900;border:none;"
-        )
+        self._ic = ic
         row.addWidget(ic)
 
         tl = QLabel(title)
-        tl.setStyleSheet(
-            f"font-size:13px;font-weight:700;color:{C('text_primary')};background:transparent;"
-        )
+        self._tl = tl
         row.addWidget(tl, 1)
 
         xb = QPushButton("×")
         xb.setFixedSize(22, 22)
-        xb.setStyleSheet(
-            f"QPushButton{{background:transparent;color:{C('text_muted')};"
-            f"border:none;font-size:16px;padding:0;min-height:0;border-radius:11px;}}"
-            f"QPushButton:hover{{color:{C('text_primary')};background:{C('surface')};}}"
-        )
+        xb.setCursor(Qt.PointingHandCursor)
         xb.clicked.connect(self._dismiss)
+        self._xb = xb
         row.addWidget(xb)
         cl.addLayout(row)
 
         if message:
             ml = QLabel(message)
             ml.setWordWrap(True)
-            ml.setStyleSheet(
-                f"font-size:12px;color:{C('text_secondary')};padding-left:36px;"
-                f"background:transparent;"
-            )
+            self._ml = ml
             cl.addWidget(ml)
 
-        # Auto-dismiss timer (no visible countdown bar)
+        self.refresh_theme()
+
         self._tick = QTimer(self)
         self._tick.setSingleShot(True)
         self._tick.timeout.connect(self._dismiss)
         self._tick.start(self._ms)
-        fade_in_widget(self, 160)
+
+    def refresh_theme(self):
+        acc = self._accent_color()
+        if self._card:
+            self._card.setStyleSheet(
+                f"QFrame#ToastCard{{"
+                f"  background:{C('surface_elevated')};"
+                f"  border-radius:12px;"
+                f"  border:1px solid {C('border')};"
+                f"  border-left:4px solid {acc};"
+                f"}}"
+            )
+        if self._ic:
+            self._ic.setStyleSheet(
+                f"background:{acc};color:#fff;border-radius:12px;"
+                f"font-size:11px;font-weight:900;border:none;"
+            )
+        if self._tl:
+            self._tl.setStyleSheet(
+                f"font-size:13px;font-weight:700;color:{C('text_primary')};"
+                f"background:transparent;border:none;"
+            )
+        if self._xb:
+            self._xb.setStyleSheet(
+                f"QPushButton{{background:transparent;color:{C('text_muted')};"
+                f"border:none;font-size:16px;padding:0;min-height:0;border-radius:11px;}}"
+                f"QPushButton:hover{{color:{C('text_primary')};background:{C('surface')};}}"
+            )
+        if self._ml:
+            self._ml.setStyleSheet(
+                f"font-size:12px;color:{C('text_secondary')};padding-left:34px;"
+                f"background:transparent;border:none;"
+            )
 
     def _dismiss(self):
         self._tick.stop()
-        _fade(self, 1.0, 0.0, 160, on_done=self._done)
+        self._done()
 
     def _done(self):
         self.closed.emit(self)
@@ -157,15 +208,15 @@ class Toast(QWidget):
 
 
 class ToastManager(QWidget):
-    """Stacks toasts top-right; restacks smoothly when one closes."""
+    """Stacks toasts top-right below toolbar and active banners."""
 
     MAX = 5
 
     def __init__(self, parent):
         super().__init__(parent)
+        self.hide()
         self._q: List[Toast] = []
 
-    # All kinds default to 3 s; errors stay 5 s so the user can read them
     def success(self, t, m=""):
         self._add(t, m, "success", 3000)
 
@@ -190,8 +241,9 @@ class ToastManager(QWidget):
         t.adjustSize()
         t.closed.connect(self._on_closed)
         self._q.append(t)
-        self._restack()
         t.show()
+        t.raise_()
+        self._restack()
 
     def _on_closed(self, t):
         try:
@@ -215,8 +267,17 @@ class ToastManager(QWidget):
         p = self.parent()
         if not p:
             return
-        x = p.width() - _W - _MARGIN
-        y = _MARGIN
+        x = max(_MARGIN, p.width() - _W - _MARGIN)
+        y = _MARGIN + 64
+        bc = getattr(p, "_banner_container", None)
+        if bc is not None:
+            try:
+                bh = max(bc.height(), bc.sizeHint().height())
+                if bh > 0 and bc.isVisible():
+                    banner_bottom = bc.mapTo(p, QPoint(0, 0)).y() + bh
+                    y = max(y, banner_bottom + 10)
+            except RuntimeError:
+                pass
         for t in self._q:
             try:
                 if t.isVisible():
@@ -229,6 +290,7 @@ class ToastManager(QWidget):
                         a.start(QPropertyAnimation.DeleteWhenStopped)
                     else:
                         t.move(x, y)
+                    t.raise_()
                     y += t.height() + _GAP
             except RuntimeError:
                 pass
@@ -239,10 +301,10 @@ class AlertBanner(QFrame):
     dismissed = pyqtSignal()
 
     _C = {
-        "warning": ("#f59e0b", "#f59e0b12"),
-        "error": ("#ef4444", "#ef444412"),
-        "info": ("#3b82f6", "#3b82f612"),
-        "success": ("#22c55e", "#22c55e12"),
+        "warning": ("#f59e0b", "rgba(245, 158, 11, 22)"),
+        "error": ("#ef4444", "rgba(239, 68, 68, 22)"),
+        "info": ("#3b82f6", "rgba(59, 130, 246, 22)"),
+        "success": ("#22c55e", "rgba(34, 197, 94, 22)"),
     }
     _ICON = {"warning": "⚠", "error": "✕", "info": "i", "success": "✓"}
 
@@ -254,19 +316,26 @@ class AlertBanner(QFrame):
         kind="warning",
         action_label="",
         action_callback=None,
-        auto_dismiss_ms=3_000,  # ← 3 seconds default
+        auto_dismiss_ms=3_000,
         dedup_key="",
     ):
         super().__init__(parent)
+        self.setObjectName("AlertBanner")
         self.dedup_key = dedup_key
+        self._kind = kind
+        self._title = title
+        self._detail = detail
         fg, bg = self._C.get(kind, self._C["warning"])
+        self._fg = fg
+        self._bg = bg
         self.setStyleSheet(
-            f"QFrame{{background:{bg};border-bottom:2px solid {fg}44;"
-            f"border-top:1px solid {fg}22;}}"
+            f"QFrame#AlertBanner{{background:{bg};border:none;border-bottom:1px solid {rgba(fg, 0.28)};"
+            f"border-top:1px solid {rgba(fg, 0.14)};}}"
         )
-        self.setFixedHeight(46)
+        self.setFixedHeight(42)
         self._build(fg, title, detail, action_label, action_callback, kind)
-        fade_in_widget(self, 180)
+        fade_in_widget(self, 160)
+        theme_bus.changed.connect(self.refresh_theme)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -289,38 +358,54 @@ class AlertBanner(QFrame):
         )
         row.addWidget(ic)
 
-        lbl = QLabel(
+        self._lbl = QLabel(
             f"<b>{title}</b>"
             + (
-                f"  <span style='font-weight:400;opacity:0.8'>{detail}</span>"
+                f"  <span style='font-weight:400;opacity:0.85'>{detail}</span>"
                 if detail
                 else ""
             )
         )
-        lbl.setStyleSheet(
-            f"color:{C('text_primary')};font-size:12px;background:transparent;"
+        self._lbl.setStyleSheet(
+            f"color:{C('text_primary')};font-size:12px;background:transparent;border:none;"
         )
-        row.addWidget(lbl, 1)
+        row.addWidget(self._lbl, 1)
 
         if action_label and action_callback:
             ab = QPushButton(action_label)
+            ab.setCursor(Qt.PointingHandCursor)
             ab.setStyleSheet(
                 f"QPushButton{{background:{fg};color:#fff;border:none;border-radius:6px;"
                 f"padding:4px 14px;font-size:11px;font-weight:700;min-height:0;}}"
-                f"QPushButton:hover{{background:{fg}cc;}}"
+                f"QPushButton:hover{{background:{rgba(fg, 0.82)};}}"
             )
             ab.clicked.connect(action_callback)
             row.addWidget(ab)
 
-        xb = QPushButton("x")
+        xb = QPushButton("×")
         xb.setFixedSize(22, 22)
+        xb.setCursor(Qt.PointingHandCursor)
+        self._xb = xb
         xb.setStyleSheet(
             f"QPushButton{{background:transparent;color:{C('text_muted')};border:none;"
-            f"font-size:14px;padding:0;min-height:0;border-radius:11px;}}"
-            f"QPushButton:hover{{background:{fg}33;color:{fg};}}"
+            f"font-size:15px;padding:0;min-height:0;border-radius:11px;}}"
+            f"QPushButton:hover{{background:{rgba(fg, 0.20)};color:{fg};}}"
         )
         xb.clicked.connect(self._close)
         row.addWidget(xb)
+
+    def refresh_theme(self):
+        if hasattr(self, "_lbl"):
+            self._lbl.setStyleSheet(
+                f"color:{C('text_primary')};font-size:12px;background:transparent;border:none;"
+            )
+        if hasattr(self, "_xb"):
+            fg = self._fg
+            self._xb.setStyleSheet(
+                f"QPushButton{{background:transparent;color:{C('text_muted')};border:none;"
+                f"font-size:15px;padding:0;min-height:0;border-radius:11px;}}"
+                f"QPushButton:hover{{background:{rgba(fg, 0.20)};color:{fg};}}"
+            )
 
     def _close(self):
         self._timer.stop()
@@ -339,18 +424,17 @@ class ErrorDialog(QWidget):
     def __init__(self, parent, account_email, account_id, title, detail):
         super().__init__(parent)
         self._id = account_id
+        self.setObjectName("ErrorDialog")
         self.setWindowFlags(Qt.SubWindow)
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(
-            f"QWidget{{background:{C('surface_elevated')};border:1px solid {C('danger')}55;"
-            f"border-radius:16px;}}"
-        )
-        self.setGraphicsEffect(make_shadow(48, 12, 130))
+        self.setGraphicsEffect(make_shadow(40, 10, 110))
         self._build(account_email, title, detail)
+        self.refresh_theme()
+        theme_bus.changed.connect(self.refresh_theme)
         self.setFixedWidth(420)
         self.adjustSize()
         self._centre()
-        fade_in_widget(self, 200)
+        self.show()
 
     def _build(self, email, title, detail):
         lay = QVBoxLayout(self)
@@ -360,84 +444,94 @@ class ErrorDialog(QWidget):
         hdr = QHBoxLayout()
         hdr.setSpacing(14)
 
-        ic_wrap = QFrame()
-        ic_wrap.setFixedSize(48, 48)
-        ic_wrap.setStyleSheet(
-            f"background:{C('danger')}18;border-radius:24px;border:none;"
-        )
-        ic_l = QVBoxLayout(ic_wrap)
+        self._ic_wrap = QFrame()
+        self._ic_wrap.setObjectName("ErrorIconWrap")
+        self._ic_wrap.setFixedSize(48, 48)
+        ic_l = QVBoxLayout(self._ic_wrap)
         ic_l.setContentsMargins(0, 0, 0, 0)
-        ic = QLabel("!")
-        ic.setAlignment(Qt.AlignCenter)
-        ic.setStyleSheet(
-            f"color:{C('danger')};font-size:24px;font-weight:900;background:transparent;"
-        )
-        ic_l.addWidget(ic)
-        hdr.addWidget(ic_wrap)
+        self._ic = QLabel("!")
+        self._ic.setAlignment(Qt.AlignCenter)
+        ic_l.addWidget(self._ic)
+        hdr.addWidget(self._ic_wrap)
 
         info = QVBoxLayout()
         info.setSpacing(3)
-        t_lbl = QLabel(title)
-        t_lbl.setStyleSheet(
-            f"font-size:15px;font-weight:700;color:{C('text_primary')};background:transparent;"
-        )
-        info.addWidget(t_lbl)
-        e_lbl = QLabel(email)
-        e_lbl.setStyleSheet(
-            f"font-size:12px;color:{C('text_muted')};background:transparent;"
-        )
-        info.addWidget(e_lbl)
+        self._t_lbl = QLabel(title)
+        info.addWidget(self._t_lbl)
+        self._e_lbl = QLabel(email)
+        info.addWidget(self._e_lbl)
         hdr.addLayout(info, 1)
 
-        xb = QPushButton("x")
-        xb.setFixedSize(28, 28)
-        xb.setStyleSheet(
-            f"QPushButton{{background:transparent;color:{C('text_muted')};border:none;"
-            f"font-size:16px;padding:0;min-height:0;border-radius:14px;}}"
-            f"QPushButton:hover{{background:{C('surface')};color:{C('text_primary')};}}"
-        )
-        xb.clicked.connect(self._dismiss)
-        hdr.addWidget(xb)
+        self._xb = QPushButton("×")
+        self._xb.setFixedSize(28, 28)
+        self._xb.setCursor(Qt.PointingHandCursor)
+        self._xb.clicked.connect(self._dismiss)
+        hdr.addWidget(self._xb)
         lay.addLayout(hdr)
 
-        sep = QFrame()
-        sep.setFixedHeight(1)
-        sep.setStyleSheet(f"background:{C('border')};border:none;")
-        lay.addWidget(sep)
+        self._sep = QFrame()
+        self._sep.setFixedHeight(1)
+        lay.addWidget(self._sep)
 
-        dl = QLabel(detail)
-        dl.setWordWrap(True)
-        dl.setStyleSheet(
-            f"font-size:12px;color:{C('text_secondary')};line-height:1.6;background:transparent;"
-        )
-        lay.addWidget(dl)
+        self._dl = QLabel(detail)
+        self._dl.setWordWrap(True)
+        lay.addWidget(self._dl)
 
         br = QHBoxLayout()
         br.setSpacing(10)
 
-        rb = QPushButton("Retry")
-        rb.setFixedHeight(40)
-        rb.setStyleSheet(
-            f"QPushButton{{background:{C('surface')};color:{C('text')};border:1px solid {C('border')};"
-            f"border-radius:10px;font-weight:600;font-size:13px;min-height:0;}}"
-            f"QPushButton:hover{{background:{C('card_hover')};border-color:{C('accent')}55;}}"
-        )
-        rb.clicked.connect(lambda: (self.retry.emit(self._id), self._dismiss()))
-        br.addWidget(rb)
+        self._rb = QPushButton("Retry")
+        self._rb.setFixedHeight(40)
+        self._rb.setCursor(Qt.PointingHandCursor)
+        self._rb.clicked.connect(lambda: (self.retry.emit(self._id), self._dismiss()))
+        br.addWidget(self._rb)
 
-        fb = QPushButton("Fix Account Settings")
-        fb.setFixedHeight(40)
-        fb.setStyleSheet(
-            f"QPushButton{{background:{C('danger')};color:#fff;border:none;border-radius:10px;"
-            f"font-weight:600;font-size:13px;min-height:0;}}"
-            f"QPushButton:hover{{background:{C('danger')}cc;}}"
-        )
-        fb.clicked.connect(lambda: (self.fix_account.emit(self._id), self._dismiss()))
-        br.addWidget(fb)
+        self._fb = QPushButton("Fix Account Settings")
+        self._fb.setFixedHeight(40)
+        self._fb.setCursor(Qt.PointingHandCursor)
+        self._fb.clicked.connect(lambda: (self.fix_account.emit(self._id), self._dismiss()))
+        br.addWidget(self._fb)
         lay.addLayout(br)
 
+    def refresh_theme(self):
+        self.setStyleSheet(
+            f"QWidget#ErrorDialog{{background:{C('surface_elevated')};"
+            f"border:1px solid {rgba(C('danger'), 0.35)};border-radius:16px;}}"
+        )
+        self._ic_wrap.setStyleSheet(
+            f"QFrame#ErrorIconWrap{{background:{rgba(C('danger'), 0.12)};border-radius:24px;border:none;}}"
+        )
+        self._ic.setStyleSheet(
+            f"color:{C('danger')};font-size:24px;font-weight:900;background:transparent;border:none;"
+        )
+        self._t_lbl.setStyleSheet(
+            f"font-size:15px;font-weight:700;color:{C('text_primary')};background:transparent;border:none;"
+        )
+        self._e_lbl.setStyleSheet(
+            f"font-size:12px;color:{C('text_muted')};background:transparent;border:none;"
+        )
+        self._xb.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{C('text_muted')};border:none;"
+            f"font-size:16px;padding:0;min-height:0;border-radius:14px;}}"
+            f"QPushButton:hover{{background:{C('surface')};color:{C('text_primary')};}}"
+        )
+        self._sep.setStyleSheet(f"background:{C('border')};border:none;")
+        self._dl.setStyleSheet(
+            f"font-size:12px;color:{C('text_secondary')};line-height:1.6;background:transparent;border:none;"
+        )
+        self._rb.setStyleSheet(
+            f"QPushButton{{background:{C('surface')};color:{C('text')};border:1px solid {C('border')};"
+            f"border-radius:10px;font-weight:600;font-size:13px;min-height:0;}}"
+            f"QPushButton:hover{{background:{C('card_hover')};border-color:{rgba(C('accent'), 0.35)};}}"
+        )
+        self._fb.setStyleSheet(
+            f"QPushButton{{background:{C('danger')};color:#fff;border:none;border-radius:10px;"
+            f"font-weight:600;font-size:13px;min-height:0;}}"
+            f"QPushButton:hover{{background:{rgba(C('danger'), 0.82)};}}"
+        )
+
     def _dismiss(self):
-        _fade(self, 1.0, 0.0, 180, on_done=self.deleteLater)
+        self.deleteLater()
 
     def _centre(self):
         p = self.parent()

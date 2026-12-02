@@ -1,6 +1,6 @@
 """
 MailShield – Scoped QSS for the security dashboard & ML panel.
-Isolated from email content styles to prevent bleeding.
+Isolated from email content styles to prevent bleeding, theme-aware (dark/light).
 """
 
 from theme import C
@@ -8,21 +8,27 @@ from theme import C
 
 def analysis_panel_qss():
     """Return scoped style sheet for #SecurityPanel and #MLPanel."""
+    surf = C("surface")
+    bdr = C("border")
+    txt = C("text")
+    surfe = C("surface_elevated")
     return f"""
     QWidget#SecurityPanel {{
-        background: rgba(15,20,38,0.85);
-        border: 1px solid rgba(255,255,255,0.08);
+        background: {surf};
+        border: 1px solid {bdr};
         border-radius: 14px;
         padding: 16px;
     }}
     QWidget#SecurityPanel QLabel {{
-        color: {C('text')};
+        color: {txt};
         background: transparent;
+        border: none;
     }}
     QWidget#SecurityPanel QProgressBar {{
-        background: rgba(255,255,255,0.08);
+        background: {surfe};
         height: 6px;
         border-radius: 3px;
+        border: none;
     }}
     QWidget#SecurityPanel QProgressBar::chunk {{
         background: qlineargradient(
@@ -34,19 +40,21 @@ def analysis_panel_qss():
     }}
 
     QWidget#MLPanel {{
-        background: rgba(15,20,38,0.85);
-        border: 1px solid rgba(255,255,255,0.08);
+        background: {surf};
+        border: 1px solid {bdr};
         border-radius: 14px;
         padding: 16px;
     }}
     QWidget#MLPanel QLabel {{
-        color: {C('text')};
+        color: {txt};
         background: transparent;
+        border: none;
     }}
     QWidget#MLPanel QProgressBar {{
-        background: rgba(255,255,255,0.08);
+        background: {surfe};
         height: 6px;
         border-radius: 3px;
+        border: none;
     }}
     QWidget#MLPanel QProgressBar::chunk {{
         background: qlineargradient(
